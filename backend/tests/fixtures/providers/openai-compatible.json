@@ -1,0 +1,73 @@
+{
+  "chat_success": {
+    "id": "chatcmpl-upstream-1",
+    "object": "chat.completion",
+    "created": 1765240000,
+    "model": "llama-3.3-70b",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Hello from OpenAI-compatible mock."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 12,
+      "completion_tokens": 7,
+      "total_tokens": 19
+    }
+  },
+  "chat_success_no_usage": {
+    "id": "chatcmpl-upstream-2",
+    "object": "chat.completion",
+    "created": 1765240005,
+    "model": "llama-3.3-70b",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Response without usage metadata."
+        },
+        "finish_reason": "stop"
+      }
+    ]
+  },
+  "remote_models": {
+    "object": "list",
+    "data": [
+      { "id": "llama-3.3-70b", "object": "model" },
+      { "id": "mixtral-8x7b", "object": "model" }
+    ]
+  },
+  "error_429": {
+    "error": {
+      "message": "Rate limit exceeded; Bearer sk-secret-should-not-leak",
+      "type": "rate_limit_error",
+      "code": "rate_limit_exceeded"
+    }
+  },
+  "error_401": {
+    "error": {
+      "message": "Invalid API key sk-upstream-1234567890",
+      "type": "invalid_request_error",
+      "code": "invalid_api_key"
+    }
+  },
+  "error_400": {
+    "error": {
+      "message": "Invalid temperature parameter",
+      "type": "invalid_request_error",
+      "code": "invalid_request_error"
+    }
+  },
+  "sse_chunks": [
+    "data: {\"id\":\"chatcmpl-up-stream\",\"object\":\"chat.completion.chunk\",\"created\":1765240010,\"model\":\"llama-3.3-70b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n",
+    "data: {\"id\":\"chatcmpl-up-stream\",\"object\":\"chat.completion.chunk\",\"created\":1765240010,\"model\":\"llama-3.3-70b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: {\"id\":\"chatcmpl-up-stream\",\"object\":\"chat.completion.chunk\",\"created\":1765240010,\"model\":\"llama-3.3-70b\",\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":2,\"total_tokens\":11}}\n\n",
+    "data: [DONE]\n\n"
+  ]
+}

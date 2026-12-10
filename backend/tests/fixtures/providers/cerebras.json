@@ -1,0 +1,35 @@
+{
+  "chat_success": {
+    "id": "chatcmpl-cerebras-1",
+    "object": "chat.completion",
+    "created": 1765240300,
+    "model": "llama3.1-8b",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Cerebras inference output."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 8,
+      "completion_tokens": 3,
+      "total_tokens": 11
+    }
+  },
+  "headers": {
+    "x-ratelimit-limit-requests-day": "14400",
+    "x-ratelimit-remaining-requests-day": "14399",
+    "x-ratelimit-reset-requests-day": "3600",
+    "x-ratelimit-limit-tokens-minute": "60000",
+    "x-ratelimit-remaining-tokens-minute": "59500"
+  },
+  "sse_no_usage_chunks": [
+    "data: {\"id\":\"cer-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Fast \"}}]}\n\n",
+    "data: {\"id\":\"cer-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"stream\"},\"finish_reason\":\"stop\"}]}\n\n",
+    "data: [DONE]\n\n"
+  ]
+}

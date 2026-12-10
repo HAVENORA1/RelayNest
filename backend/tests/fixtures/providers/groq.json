@@ -1,0 +1,31 @@
+{
+  "chat_success": {
+    "id": "chatcmpl-groq-1",
+    "object": "chat.completion",
+    "created": 1765240200,
+    "model": "llama-3.3-70b-versatile",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "Groq ultra-fast response."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 10,
+      "completion_tokens": 4,
+      "total_tokens": 14
+    }
+  },
+  "headers": {
+    "x-ratelimit-limit-requests": "14400",
+    "x-ratelimit-remaining-requests": "14390",
+    "x-ratelimit-reset-requests": "2m30s",
+    "x-ratelimit-limit-tokens": "6000",
+    "x-ratelimit-remaining-tokens": "5900",
+    "x-ratelimit-reset-tokens": "45s"
+  }
+}

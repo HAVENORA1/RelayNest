@@ -1,0 +1,19 @@
+# Local development secrets ONLY (never commit .dev.vars; placeholders only)
+# Generate 32-byte base64 AES-256-GCM key:
+#   openssl rand -base64 32
+CREDENTIAL_ENCRYPTION_KEY=REPLACE_WITH_32_BYTE_BASE64_KEY
+
+# Optional key version rotation:
+# CREDENTIAL_ENCRYPTION_ACTIVE_VERSION=1
+# CREDENTIAL_ENCRYPTION_KEY_V2=
+
+# Generate admin token & SHA-256 hex hash:
+#   TOKEN="rna_$(openssl rand -base64 32 | tr -d '=' | tr '+/' '-_')"
+#   printf '%s' "$TOKEN" | sha256sum
+OWNER_ADMIN_TOKEN_HASH=0000000000000000000000000000000000000000000000000000000000000000
+
+# Optional Cloudflare Account Analytics:Read token (never put in APK)
+# CF_ANALYTICS_TOKEN=
+# CF_ACCOUNT_ID=
+ENVIRONMENT=development
+PUBLIC_BASE_URL=http://127.0.0.1:8787

@@ -1,0 +1,24 @@
+{
+  "name": "relaynest-backend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RelayNest Cloudflare Workers AI API Gateway backend",
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:workers": "vitest run -c vitest.workers.config.ts"
+  },
+  "dependencies": {
+    "hono": "^4.7.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.12.21",
+    "@cloudflare/workers-types": "^4.20250408.0",
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4",
+    "wrangler": "^4.172.1"
+  }
+}

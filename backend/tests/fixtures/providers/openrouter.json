@@ -1,0 +1,41 @@
+{
+  "chat_success": {
+    "id": "gen-or-1",
+    "object": "chat.completion",
+    "created": 1765240100,
+    "model": "meta-llama/llama-3.3-70b-instruct:free",
+    "choices": [
+      {
+        "index": 0,
+        "message": {
+          "role": "assistant",
+          "content": "OpenRouter free tier answer."
+        },
+        "finish_reason": "stop"
+      }
+    ],
+    "usage": {
+      "prompt_tokens": 15,
+      "completion_tokens": 5,
+      "total_tokens": 20
+    }
+  },
+  "key_info": {
+    "data": {
+      "label": "free-key",
+      "limit": 200,
+      "limit_remaining": 185,
+      "is_free_tier": true
+    }
+  },
+  "headers": {
+    "x-ratelimit-limit": "20",
+    "x-ratelimit-remaining": "19",
+    "x-ratelimit-reset": "1765240160"
+  },
+  "remote_models": {
+    "data": [
+      { "id": "meta-llama/llama-3.3-70b-instruct:free", "name": "Llama 3.3 70B Free", "context_length": 131072 }
+    ]
+  }
+}

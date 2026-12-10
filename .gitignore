@@ -1,0 +1,29 @@
+# Secrets and local config
+.dev.vars
+.env
+.env.*
+!.env.example
+
+# Backend
+node_modules/
+.wrangler/
+dist/
+coverage/
+*.log
+
+# Flutter / Android
+.dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+build/
+mobile/android/.gradle/
+mobile/android/local.properties
+*.jks
+*.keystore
+key.properties
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.iml

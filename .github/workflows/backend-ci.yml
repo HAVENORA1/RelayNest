@@ -1,0 +1,42 @@
+name: RelayNest Backend CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify-backend:
+    name: Typecheck, Node Tests, Workerd Tests & Wrangler Dry-Run (Linux)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0)
+        run: npm install -g pnpm@12.22.0
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Run TypeScript typecheck
+        run: pnpm typecheck
+
+      - name: Run Node / node:sqlite test suite
+        run: pnpm test
+
+      - name: Run Cloudflare Workers (workerd) test suite
+        run: pnpm test:workers
+
+      - name: Verify Wrangler deploy dry-run
+        run: pnpm exec wrangler deploy --dry-run --outdir dist

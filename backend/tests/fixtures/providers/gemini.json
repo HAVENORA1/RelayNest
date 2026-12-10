@@ -1,0 +1,47 @@
+{
+  "chat_success": {
+    "candidates": [
+      {
+        "content": {
+          "role": "model",
+          "parts": [{ "text": "Gemini 2.5 Flash response." }]
+        },
+        "finishReason": "STOP"
+      }
+    ],
+    "usageMetadata": {
+      "promptTokenCount": 14,
+      "candidatesTokenCount": 6,
+      "totalTokenCount": 20
+    },
+    "modelVersion": "gemini-2.5-flash"
+  },
+  "remote_models": {
+    "models": [
+      {
+        "name": "models/gemini-2.5-flash",
+        "displayName": "Gemini 2.5 Flash",
+        "inputTokenLimit": 1048576,
+        "outputTokenLimit": 8192
+      }
+    ]
+  },
+  "error_resource_exhausted": {
+    "error": {
+      "code": 429,
+      "message": "Quota exceeded for quota metric AIzaFakeSecret12345",
+      "status": "RESOURCE_EXHAUSTED"
+    }
+  },
+  "error_unauthenticated": {
+    "error": {
+      "code": 401,
+      "message": "API key not valid",
+      "status": "UNAUTHENTICATED"
+    }
+  },
+  "sse_chunks": [
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Gemini \"}]}}]}\n\n",
+    "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"stream!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":11,\"candidatesTokenCount\":2,\"totalTokenCount\":13}}\n\n"
+  ]
+}

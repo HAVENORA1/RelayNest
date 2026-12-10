@@ -1,0 +1,126 @@
+RelayNest — Phase 2 Backend Review Package Handoff Report
+Generated: 2026-12-09 (local time +05:30)
+
+========================================================================
+1. PROJECT & ARCHIVE SUMMARY
+========================================================================
+Project Directory:
+  /data/user/0/ai.antigem/files/home/projects/relaynest
+
+Archive Filename & Location:
+  /data/user/0/ai.antigem/files/home/projects/relaynest/RelayNest_Phase_2_Backend_Review.zip
+
+Archive Size:
+  297,420 bytes (291K compressed; 880,246 bytes uncompressed across 124 files)
+
+Archive SHA-256 Checksum:
+  fa78571859114562390cb0dd1025b9cb1cca108ccc2d939ca7bbddb5fc1f767c
+
+Master Spec Integrity (`docs/00-master-spec.md`):
+  Unmodified — SHA-256 cd563628a2f70467258a357a45fc02c19390159953bb8a6558793975471ef1ef
+
+========================================================================
+2. INCLUDED TOP-LEVEL FOLDERS & FILES
+========================================================================
+Inside `RelayNest_Phase_2_Backend_Review.zip`:
+  - .gitignore
+  - FILE_MANIFEST.txt                (full SHA-256 & byte-size inventory of all 123 included source/doc files)
+  - HANDOFF.md
+  - MIGRATION_GUIDE.md
+  - PROGRESS.md                      (latest, with historical Phase 1 snapshots cleanly labeled)
+  - PROJECT_CONTEXT.md
+  - README.md
+  - docs/                            (11 files: docs/00-master-spec.md through docs/10-roadmap.md)
+  - backend/                         (106 files total)
+      - .dev.vars.example            (placeholder secret template only; no real credentials)
+      - README.md
+      - package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - tsconfig.json
+      - tsconfig.test.json
+      - vitest.config.ts
+      - vitest.workers.config.ts
+      - wrangler.toml
+      - migrations/                  (0001_init.sql, 0002_seed_defaults.sql)
+      - src/                         (index.ts, container.ts, types.ts, adapters/*, middleware/*,
+                                      repositories/*, routes/*, schemas/*, services/*, utils/*)
+      - tests/                       (6 Vitest suites, tests/helpers/*, tests/fixtures/providers/*)
+
+Alongside the archive in the project root:
+  - /data/user/0/ai.antigem/files/home/projects/relaynest/PHASE_2_REVIEW_HANDOFF.txt
+
+========================================================================
+3. INTENTIONALLY EXCLUDED FILES & DIRECTORIES
+========================================================================
+  - backend/node_modules/            (excluded third-party dependency tree; install via `pnpm install --frozen-lockfile`)
+  - .git/                            (repository history excluded)
+  - .env*, .dev.vars, *.pem, *.key, *.jks, *.keystore
+                                     (none present in repo; pattern-excluded as secret safeguard)
+  - .wrangler/, dist/, .vitest/, coverage/, *.sqlite*
+                                     (build outputs, caches, and runtime database files excluded)
+  - Prior Phase 1 migration/review archives & root-only Phase 1 metadata:
+      RelayNest_Antigravity_Migration.zip, RelayNest_Antigravity_Migration.zip.sha256,
+      RelayNest_Phase1_Documentation_Review/, RelayNest_Phase1_Documentation_Review.zip,
+      FILE_MANIFEST.md, NEXT_AGENT_PROMPT.md, SHA256SUMS
+      (excluded so historical Phase 1 archives are not nested inside the Phase 2 review package)
+  - PHASE_2_REVIEW_HANDOFF.txt       (generated after finalizing/hashing the ZIP so checksum matches; kept at project root alongside the ZIP)
+
+========================================================================
+4. VERIFICATION RESULTS (EXECUTED ON HOST)
+========================================================================
+Typecheck Command:
+  cd /data/user/0/ai.antigem/files/home/projects/relaynest/backend && pnpm typecheck
+  (runs: `tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit`)
+Result:
+  PASSED — exit code 0, 0 TypeScript errors.
+
+Automated Test Command:
+  cd /data/user/0/ai.antigem/files/home/projects/relaynest/backend && pnpm test
+  (runs: `vitest run` using `vitest.config.ts`)
+Result:
+  PASSED — exit code 0, Duration 6.64s:
+    - Test Files: 6 passed (6)
+        * tests/migrations.test.ts            (2 tests)  PASSED
+        * tests/crypto-security.test.ts       (4 tests)  PASSED
+        * tests/adapters.test.ts              (6 tests)  PASSED
+        * tests/admin-crud.test.ts            (1 test)   PASSED
+        * tests/routing-fallback.test.ts      (5 tests)  PASSED
+        * tests/rate-limit-and-budget.test.ts (4 tests)  PASSED
+    - Tests: 22 passed (22), 0 failed, 0 skipped.
+
+Runtime Harness Used by `pnpm test`:
+  LOCAL HARNESS (`node:sqlite` + in-memory KV + mock `fetch`), NOT real Cloudflare `workerd`/D1/KV:
+    - `backend/tests/helpers/d1-sqlite.ts` (`Node v26.13.1` built-in `node:sqlite` `DatabaseSync(':memory:')` with `PRAGMA foreign_keys = ON`)
+    - `backend/tests/helpers/kv-memory.ts` (in-memory KV with TTL & fault injection)
+    - `backend/tests/helpers/mock-fetch.ts` (mock upstream provider HTTP/SSE responses)
+
+Archive Integrity & Secret Scan:
+  - `unzip -t RelayNest_Phase_2_Backend_Review.zip`: PASSED (`No errors detected`, all 124 entries tested OK).
+  - Secret grep across `backend/`, `docs/`, `PROGRESS.md`, `HANDOFF.md`, `PROJECT_CONTEXT.md`, `MIGRATION_GUIDE.md`
+    (excluding `node_modules/`): ZERO real credentials found; only documented `.dev.vars.example` placeholders and clearly synthetic test literals inside `backend/tests/`.
+
+========================================================================
+5. LINUX CI / WORKERD & UNVERIFIED ITEMS (NOT RUN / PENDING)
+========================================================================
+Linux CI / `workerd` Pool Verification Status:
+  NOT RUN / PENDING
+  Reason: Host environment is `aarch64 Android` (Termux). Cloudflare's `workerd` package does not publish `android-arm64` binaries (`postinstall` fails with `Unsupported platform: android arm64 LE`).
+  Target config ready for Linux/macOS/Windows CI:
+    `backend/vitest.workers.config.ts` + `backend/wrangler.toml` (`pnpm add -D wrangler @cloudflare/vitest-pool-workers && pnpm test:workers`).
+
+Other Items Not Verified Locally (Pending Live Cloudflare Deployment in Phase 3):
+  1. Real Cloudflare D1 write-unit (`rows_written`) billing behavior on blocked `rate_limit_windows` UPSERTs and cron retention `DELETE`s.
+  2. Live D1 `PRAGMA foreign_keys` runtime enforcement parity compared with local `node:sqlite`.
+  3. Live Worker CPU timing (`10 ms` Free-plan CPU cap) and subrequest limits (`50` per invocation) inside Cloudflare `workerd`.
+  4. Cloudflare `RATE_LIMITER` (`[[ratelimits]]`) binding and custom-domain WAF rule availability/quotas under a Free Cloudflare account.
+  5. Live `CF_ANALYTICS_TOKEN` GraphQL response ingestion against a real account (currently tested via schema/report handling with unavailable fallback).
+  6. `plan.*` and `platform.*` settings in `0002_seed_defaults.sql` remain flagged `"verified": false` until Phase 3 live verification.
+
+========================================================================
+6. PHASE STATUS CONFIRMATION
+========================================================================
+  - Phase 1 (Architecture & Docs): APPROVED (2026-12-09).
+  - Phase 2 (Backend & Tests):     COMPLETE LOCALLY (awaiting owner review & Linux CI `workerd` check).
+  - Phase 3 (Android Flutter App, Deployment & Final Delivery): NOT STARTED.
+  - No `mobile/` Flutter code has been created and NO deployment (`wrangler deploy`) has been performed.

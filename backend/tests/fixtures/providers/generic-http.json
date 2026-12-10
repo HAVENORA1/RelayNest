@@ -1,0 +1,35 @@
+{
+  "mapping": {
+    "request": {
+      "path": "/infer",
+      "body": {
+        "prompt": "{{last_user_message}}",
+        "system": "{{system_prompt}}",
+        "temp": "{{temperature}}",
+        "max_tokens": "{{max_tokens}}"
+      }
+    },
+    "response": {
+      "text_path": "output.text",
+      "finish_reason_path": "output.stop_reason",
+      "usage": {
+        "input": "meta.tokens.prompt",
+        "output": "meta.tokens.completion",
+        "total": "meta.tokens.total"
+      }
+    }
+  },
+  "chat_success": {
+    "output": {
+      "text": "Generic HTTP normalized answer.",
+      "stop_reason": "stop"
+    },
+    "meta": {
+      "tokens": {
+        "prompt": 9,
+        "completion": 4,
+        "total": 13
+      }
+    }
+  }
+}
