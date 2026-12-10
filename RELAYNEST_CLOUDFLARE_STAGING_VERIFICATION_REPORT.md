@@ -3,10 +3,12 @@
 **Project:** RelayNest ("One Gateway. Multiple AI Providers. Full Control.")  
 **Phase:** 2 — Backend & Infrastructure Verification (Gate 2: Live Cloudflare Staging)  
 **Verified Staging Commit SHA:** `4cae97653145dbb3cd0aefff3f2aa5220599740a`  
+**Audited Report Commit & Byte-for-Byte Tree Match:** `78ca1cf73763b7f066600244d1305b9653b5a3bd` (provably shares identical `backend` tree OID `e323d7a4998cd6ce9aab633dbe720a0d23768c29` and `.github` tree OID `2bde4fb6e9604e72b63a54f29349369a123335b4` across all 113 files — see `RELAYNEST_COMMIT_INTEGRITY_VERIFICATION.md`)  
 **Staging Verification Workflow Run:** https://github.com/HAVENORA1/RelayNest/actions/runs/48476748448  
 **Matching Linux Workerd CI Runs:**
-- Initial Final Verification Commit (`da1f3b396d8623ad2a70f95df4ca71a32ce5aae8`): https://github.com/HAVENORA1/RelayNest/actions/runs/48461148650  
+- Baseline Final Verification Commit (`da1f3b396d8623ad2a70f95df4ca71a32ce5aae8`): https://github.com/HAVENORA1/RelayNest/actions/runs/48461148650  
 - Staging Config Commit (`4cae97653145dbb3cd0aefff3f2aa5220599740a`): https://github.com/HAVENORA1/RelayNest/actions/runs/48476749313  
+- Report Commit (`78ca1cf73763b7f066600244d1305b9653b5a3bd`): https://github.com/HAVENORA1/RelayNest/actions/runs/48477236600  
 **Phase 3 Status:** NOT STARTED (Strictly blocked pending independent final review and approval)
 
 ---

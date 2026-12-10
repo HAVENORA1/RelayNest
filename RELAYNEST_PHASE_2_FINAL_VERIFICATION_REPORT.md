@@ -3,9 +3,10 @@
 **Project:** RelayNest ("One Gateway. Multiple AI Providers. Full Control.")  
 **Report Date:** 2026-12-10  
 **Linux CI Run URLs:**
-- Baseline Final Verification Commit (`da1f3b396d8623ad2a70f95df4ca71a32ce5aae8`): https://github.com/HAVENORA1/RelayNest/actions/runs/48461148650  
-- Latest Staging-Configured Commit (`4cae97653145dbb3cd0aefff3f2aa5220599740a`): https://github.com/HAVENORA1/RelayNest/actions/runs/48476749313  
-**Live Cloudflare Staging Run URL:** https://github.com/HAVENORA1/RelayNest/actions/runs/48476748448 (see `RELAYNEST_CLOUDFLARE_STAGING_VERIFICATION_REPORT.md`)  
+- Baseline Commit (`da1f3b396d8623ad2a70f95df4ca71a32ce5aae8`): https://github.com/HAVENORA1/RelayNest/actions/runs/48461148650  
+- Staging Config Commit (`4cae97653145dbb3cd0aefff3f2aa5220599740a`): https://github.com/HAVENORA1/RelayNest/actions/runs/48476749313  
+- Report Commit (`78ca1cf73763b7f066600244d1305b9653b5a3bd`): https://github.com/HAVENORA1/RelayNest/actions/runs/48477236600  
+**Live Cloudflare Staging Run URL:** https://github.com/HAVENORA1/RelayNest/actions/runs/48476748448 (on `4cae97653145dbb3cd0aefff3f2aa5220599740a`; identical `backend/` + `.github/` tree OIDs `e323d7a4...` / `2bde4fb6...` verified in `RELAYNEST_COMMIT_INTEGRITY_VERIFICATION.md`)  
 **Phase 3 Status:** NOT STARTED (Strictly blocked pending independent review and explicit Phase 2 Final Approval)
 
 ---
@@ -15,11 +16,11 @@
 | Check / Verification Gate | Status | Evidence / Details |
 |---|---|---|
 | Gate 1a: Push `.github/workflows/backend-ci.yml` | **PASS** | Pushed with `workflow`-scoped GitHub PAT to `HAVENORA1/RelayNest` (`main`). |
-| Gate 1b: `pnpm install --frozen-lockfile` (Linux CI) | **PASS** | Executed in Runs `48461148650` and `48476749313` (`ubuntu-latest`, Node `22`, `pnpm 12.22.0`). |
-| Gate 1c: `pnpm typecheck` (Linux CI & local) | **PASS** | `tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit` exited `0` (`0` errors) in Runs `48461148650` and `48476749313`. |
-| Gate 1d: `pnpm test` (`node:sqlite` suite on Linux CI) | **PASS** | **8 files passed (8), 36 tests passed (36), 0 failed, 0 skipped** in Runs `48461148650` and `48476749313`. |
-| Gate 1e: `pnpm test:workers` (real `workerd` runtime on Linux CI) | **PASS** | **1 file passed (1), 3 tests passed (3), 0 failed, 0 skipped** via `@cloudflare/vitest-pool-workers@0.12.21` / Miniflare + `workerd@1.20260310.1`. |
-| Gate 1f: `wrangler deploy --dry-run --outdir dist` (Linux CI) | **PASS** | `wrangler 4.172.1` bundled Worker cleanly in Runs `48461148650` and `48476749313`. |
+| Gate 1b: `pnpm install --frozen-lockfile` (Linux CI) | **PASS** | Executed in Runs `48461148650`, `48476749313`, and `48477236600` (`ubuntu-latest`, Node `22`, `pnpm 12.22.0`). |
+| Gate 1c: `pnpm typecheck` (Linux CI & local) | **PASS** | `tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit` exited `0` (`0` errors) in Runs `48461148650`, `48476749313`, and `48477236600`. |
+| Gate 1d: `pnpm test` (`node:sqlite` suite on Linux CI) | **PASS** | **8 files passed (8), 36 tests passed (36), 0 failed, 0 skipped** in Runs `48461148650`, `48476749313`, and `48477236600` (`2.74s` on `78ca1cf`). |
+| Gate 1e: `pnpm test:workers` (real `workerd` runtime on Linux CI) | **PASS** | **1 file passed (1), 3 tests passed (3), 0 failed, 0 skipped** (`1.66s` on `78ca1cf` in Run `48477236600`) via `@cloudflare/vitest-pool-workers@0.12.21` / Miniflare + `workerd@1.20260310.1`. |
+| Gate 1f: `wrangler deploy --dry-run --outdir dist` (Linux CI) | **PASS** | `wrangler 4.172.1` bundled Worker (`510.48 KiB / gzip 95.23 KiB`) in Runs `48461148650`, `48476749313`, and `48477236600`. |
 | Gate 2a: Separate Cloudflare Staging Environment | **PASS** | Created isolated `relaynest-db-staging` (`fa9d6e73-3dd8-401d-84df-969e2a84912e`), `relaynest-kv-staging` (`da6b62e6f1d946bd95a5526730ad1541`), and deployed `relaynest-staging` (`https://relaynest-staging.test33y.workers.dev`) in Run `48476748448`. Zero production resources touched. |
 | Gate 2b: Live Cloudflare D1 (`0001`, `0002`, `0003`, batch, `RETURNING`, FKs) | **PASS** | Migrations `0001`–`0003` applied via `wrangler d1 migrations apply --remote --env staging`; `UPDATE RETURNING` (`v2`), FK violation (`SQLITE_CONSTRAINT_FOREIGNKEY [code: 7500]`), `PATCH /settings` batch (`200`), and `db.batch()` rollback (`FAIL_BATCH_IMPORT: 500`, `[]`) all verified in Run `48476748448`. |
 | Gate 2c: Live Cloudflare KV & `RATE_LIMITER` Binding | **PASS** | REST + Worker + Wrangler CLI KV write/read/delete/cache-invalidation/404 (`04:47:58Z`) & `list: []` verified; `RATE_LIMITER` (`5/10s`) allowed `1–6` (`200`), denied `7–8` (`429 rate_limited`), and recovered (`200`) after `13s` in Run `48476748448`. |
