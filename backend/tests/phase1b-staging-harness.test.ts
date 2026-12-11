@@ -19,10 +19,14 @@ import {
   type HttpTransport,
 } from '../scripts/phase1b-staging/common';
 import {
+  auditJobAMigrationInspectionReadOnly,
   auditWorkflowSecurityPolicy,
   evaluateEncryptionKeyLifecycle,
+  EXPECTED_APPLIED_MIGRATIONS,
+  extractJobBlock,
   invalidateAdminTokenFailClosed,
   verifyHarnessCheckoutScope,
+  verifyReadOnlyD1MigrationResponses,
   verifyWorkflowArtifactConsistency,
 } from '../scripts/phase1b-staging/safety';
 import { runJobCAdminTests } from '../scripts/phase1b-staging/job-c-admin';
@@ -828,5 +832,128 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
         expectedByteLength: ok.bytes,
       }),
     ).rejects.toThrow(/STALE_WORKFLOW_ARTIFACT/);
+  });
+
+  it('enforces pure SELECT-only D1 migration inspection in Job A and rejects wrangler d1 migrations or DDL/write SQL', async () => {
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
+    const workflowYaml = await fs.readFile(wfPath, 'utf8');
+
+    const jobA = extractJobBlock(workflowYaml, 'job_a_read_only_preflight');
+    expect(jobA).not.toMatch(/wrangler\s+d1\s+migrations\b/i);
+    expect(jobA).not.toMatch(/\bD1:(Edit|Write)\b/i);
+
+    const commands = auditJobAMigrationInspectionReadOnly(jobA);
+    expect(commands.length).toBeGreaterThanOrEqual(5);
+    for (const sql of commands) {
+      expect(sql.trim()).toMatch(/^SELECT\b/i);
+      expect(sql).not.toMatch(/\b(CREATE|INSERT|UPDATE|DELETE|ALTER|DROP|REPLACE|TRUNCATE|ATTACH|DETACH|VACUUM)\b/i);
+    }
+    expect(commands.some((s) => /FROM\s+sqlite_master\b/i.test(s) && /d1_migrations/i.test(s))).toBe(true);
+    expect(commands.some((s) => /FROM\s+d1_migrations\b/i.test(s))).toBe(true);
+
+    const withMigrationsList = workflowYaml.replace(
+      'echo "=== CHECK d1_migrations TABLE PRESENCE (SELECT ONLY) ==="',
+      'pnpm exec wrangler d1 migrations list relaynest-db-staging --remote --env staging',
+    );
+    expect(() => auditWorkflowSecurityPolicy(withMigrationsList)).toThrow(
+      /JOB_A_MIGRATIONS_COMMAND_VIOLATION/,
+    );
+
+    const withWriteSql = workflowYaml.replace(
+      'SELECT name FROM sqlite_master WHERE type = \'table\' AND name = \'d1_migrations\';',
+      'CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER);',
+    );
+    expect(() => auditWorkflowSecurityPolicy(withWriteSql)).toThrow(/JOB_A_D1_WRITE_SQL_VIOLATION/);
+
+    const withStackedSql = workflowYaml.replace(
+      'SELECT id, name FROM d1_migrations ORDER BY id ASC;',
+      'SELECT id, name FROM d1_migrations; DROP TABLE audit_events;',
+    );
+    expect(() => auditWorkflowSecurityPolicy(withStackedSql)).toThrow(/JOB_A_D1_WRITE_SQL_VIOLATION/);
+
+    const withD1EditComment = workflowYaml.replace('D1:Read', 'D1:Edit');
+    expect(() => auditWorkflowSecurityPolicy(withD1EditComment)).toThrow(
+      /JOB_A_READONLY_TOKEN_VIOLATION/,
+    );
+  });
+
+  it('fails closed on missing table, missing/unexpected rows, local mismatch, or uncertain query results during Job A migration verification', () => {
+    const validTable = [{ success: true, results: [{ name: 'd1_migrations' }] }];
+    const validRows = [
+      {
+        success: true,
+        results: EXPECTED_APPLIED_MIGRATIONS.map((name, idx) => ({ id: idx + 1, name })),
+      },
+    ];
+
+    expect(
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: validTable,
+        migrationsRowsResponse: validRows,
+        localMigrationFiles: [...EXPECTED_APPLIED_MIGRATIONS],
+      }),
+    ).toEqual([...EXPECTED_APPLIED_MIGRATIONS]);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: [{ success: true, results: [] }],
+        migrationsRowsResponse: validRows,
+      }),
+    ).toThrow(/MISSING_D1_MIGRATIONS_TABLE/);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: [{ success: false, results: [] }],
+        migrationsRowsResponse: validRows,
+      }),
+    ).toThrow(/UNCERTAIN_D1_RESPONSE/);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: validTable,
+        migrationsRowsResponse: [
+          {
+            success: true,
+            results: [
+              { id: 1, name: '0001_init.sql' },
+              { id: 2, name: '0002_seed_defaults.sql' },
+              { id: 3, name: '0003_circuit_window.sql' },
+            ],
+          },
+        ],
+      }),
+    ).toThrow(/D1_MIGRATIONS_MISMATCH/);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: validTable,
+        migrationsRowsResponse: [
+          {
+            success: true,
+            results: [
+              ...EXPECTED_APPLIED_MIGRATIONS.map((name, idx) => ({ id: idx + 1, name })),
+              { id: 5, name: '0005_accounts.sql' },
+            ],
+          },
+        ],
+      }),
+    ).toThrow(/D1_MIGRATIONS_MISMATCH/);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: validTable,
+        migrationsRowsResponse: [{ success: false, results: [] }],
+      }),
+    ).toThrow(/UNCERTAIN_D1_RESPONSE/);
+
+    expect(() =>
+      verifyReadOnlyD1MigrationResponses({
+        tableExistsResponse: validTable,
+        migrationsRowsResponse: validRows,
+        localMigrationFiles: [...EXPECTED_APPLIED_MIGRATIONS, '0005_accounts.sql'],
+      }),
+    ).toThrow(/LOCAL_MIGRATIONS_MISMATCH/);
   });
 });

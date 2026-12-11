@@ -332,31 +332,56 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          echo "=== D1 MIGRATIONS LIST ==="
-          MIG_OUT=$(pnpm exec wrangler d1 migrations list "${EXPECTED_D1_NAME}" --remote --env staging)
-          echo "$MIG_OUT"
-          if echo "$MIG_OUT" | grep -qi "Migrations to be applied"; then
-            echo "ERROR: Pending migrations detected on staging D1; refusing to proceed."
-            exit 1
-          fi
-          if ! echo "$MIG_OUT" | grep -qi "No migrations to be applied"; then
-            echo "ERROR: Uncertain migration state from wrangler d1 migrations list; refusing to proceed."
-            exit 1
-          fi
-
-          APPLIED_MIG_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
-            --command "SELECT name FROM d1_migrations ORDER BY id ASC;")
+          echo "=== CHECK d1_migrations TABLE PRESENCE (SELECT ONLY) ==="
+          MIG_TABLE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'd1_migrations';")
           node -e '
             const data = JSON.parse(process.argv[1]);
-            const rows = (data?.[0]?.results || []).map((r) => r.name);
+            const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
+            const rows = Array.isArray(batch?.results) ? batch.results : null;
+            if (!batch || batch.success !== true || !rows) {
+              console.error("ERROR: Uncertain sqlite_master query result for d1_migrations.");
+              process.exit(1);
+            }
+            if (rows.length !== 1 || rows[0]?.name !== "d1_migrations") {
+              console.error("ERROR: d1_migrations table is missing on staging D1; refusing to proceed.");
+              process.exit(1);
+            }
+            console.log("VERIFIED_D1_MIGRATIONS_TABLE_PRESENT=true");
+          ' "$MIG_TABLE_JSON"
+
+          echo "=== INSPECT APPLIED D1 MIGRATIONS (SELECT ONLY) ==="
+          APPLIED_MIG_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT id, name FROM d1_migrations ORDER BY id ASC;")
+          node -e '
+            const fs = require("fs");
+            const data = JSON.parse(process.argv[1]);
+            const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
+            const rawRows = Array.isArray(batch?.results) ? batch.results : null;
+            if (!batch || batch.success !== true || !rawRows) {
+              console.error("ERROR: Uncertain query result reading d1_migrations.");
+              process.exit(1);
+            }
             const expected = [
               "0001_init.sql",
               "0002_seed_defaults.sql",
               "0003_circuit_window.sql",
               "0004_d1_write_budget.sql",
             ];
+            const localSqlFiles = fs.readdirSync("migrations")
+              .filter((f) => f.endsWith(".sql"))
+              .sort();
+            if (localSqlFiles.length !== expected.length || expected.some((name, i) => localSqlFiles[i] !== name)) {
+              console.error("ERROR: Local backend/migrations/*.sql mismatch:", localSqlFiles);
+              process.exit(1);
+            }
+            const rows = rawRows.map((r) => (typeof r?.name === "string" ? r.name : ""));
+            if (rows.some((name) => name.length === 0)) {
+              console.error("ERROR: Malformed or empty migration row in d1_migrations:", rawRows);
+              process.exit(1);
+            }
             if (rows.length !== expected.length || expected.some((name, i) => rows[i] !== name)) {
-              console.error("Unexpected applied D1 migrations:", rows);
+              console.error("ERROR: Unexpected or missing D1 migrations:", rows);
               process.exit(1);
             }
             console.log("VERIFIED_APPLIED_MIGRATIONS:", JSON.stringify(rows));

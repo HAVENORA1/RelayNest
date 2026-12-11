@@ -304,6 +304,151 @@ export function extractJobBlock(workflowYaml: string, jobKey: string): string {
   return lines.slice(startIdx, endIdx).join('\n');
 }
 
+export const EXPECTED_APPLIED_MIGRATIONS = [
+  '0001_init.sql',
+  '0002_seed_defaults.sql',
+  '0003_circuit_window.sql',
+  '0004_d1_write_budget.sql',
+] as const;
+
+const FORBIDDEN_D1_WRITE_SQL_RE =
+  /\b(CREATE|INSERT|UPDATE|DELETE|ALTER|DROP|REPLACE|TRUNCATE|ATTACH|DETACH|VACUUM)\b/i;
+
+function extractD1CommandsFromJob(jobBlock: string): string[] {
+  const nonCommentBlock = jobBlock
+    .split(/\r?\n/)
+    .filter((line) => !line.trim().startsWith('#'))
+    .join('\n');
+
+  if (/\bwrangler\s+d1\s+migrations\b/i.test(nonCommentBlock)) {
+    throw new Error(
+      'JOB_A_MIGRATIONS_COMMAND_VIOLATION: Job A must not invoke "wrangler d1 migrations" (use pure SELECT queries via d1 execute).',
+    );
+  }
+  if (/\bwrangler\s+d1\s+execute\b[^\n]*--file\b/i.test(nonCommentBlock)) {
+    throw new Error(
+      'JOB_A_D1_FILE_VIOLATION: Job A must not pass --file to wrangler d1 execute.',
+    );
+  }
+
+  const commands: string[] = [];
+  const cmdRe = /wrangler\s+d1\s+execute[\s\S]*?--command\s+(?:"([^"]*)"|'([^']*)')/g;
+  for (const match of nonCommentBlock.matchAll(cmdRe)) {
+    const sql = (match[1] ?? match[2] ?? '').trim();
+    if (!sql) {
+      throw new Error('JOB_A_D1_EMPTY_SQL_VIOLATION: Empty SQL --command encountered in Job A.');
+    }
+    commands.push(sql);
+  }
+  return commands;
+}
+
+export function auditJobAMigrationInspectionReadOnly(jobABlock: string): string[] {
+  if (/\bD1:(Edit|Write)\b/i.test(jobABlock)) {
+    throw new Error(
+      'JOB_A_READONLY_TOKEN_VIOLATION: Job A must never request D1:Edit or D1:Write permissions.',
+    );
+  }
+
+  const sqlCommands = extractD1CommandsFromJob(jobABlock);
+  if (sqlCommands.length === 0) {
+    throw new Error(
+      'JOB_A_MISSING_SELECT_MIGRATION_CHECK: Expected read-only D1 SELECT queries in Job A.',
+    );
+  }
+
+  for (const sql of sqlCommands) {
+    const normalized = sql.replace(/\s+/g, ' ').trim();
+    if (!/^SELECT\b/i.test(normalized)) {
+      throw new Error(
+        `JOB_A_D1_WRITE_SQL_VIOLATION: Job A D1 command must start with SELECT, got: ${normalized}`,
+      );
+    }
+    const withoutTrailingSemi = normalized.replace(/;\s*$/, '');
+    if (withoutTrailingSemi.includes(';')) {
+      throw new Error(
+        `JOB_A_D1_WRITE_SQL_VIOLATION: Multi-statement SQL is forbidden in Job A: ${normalized}`,
+      );
+    }
+    if (FORBIDDEN_D1_WRITE_SQL_RE.test(normalized)) {
+      throw new Error(
+        `JOB_A_D1_WRITE_SQL_VIOLATION: Forbidden mutating/DDL keyword in Job A SQL: ${normalized}`,
+      );
+    }
+  }
+
+  const hasSqliteMasterTableCheck = sqlCommands.some(
+    (s) => /sqlite_master/i.test(s) && /d1_migrations/i.test(s),
+  );
+  const hasAppliedMigrationsSelect = sqlCommands.some((s) =>
+    /FROM\s+d1_migrations\b/i.test(s),
+  );
+  if (!hasSqliteMasterTableCheck || !hasAppliedMigrationsSelect) {
+    throw new Error(
+      'JOB_A_MISSING_SELECT_MIGRATION_CHECK: Job A must inspect both sqlite_master (for d1_migrations existence) and d1_migrations rows via SELECT.',
+    );
+  }
+
+  for (const mig of EXPECTED_APPLIED_MIGRATIONS) {
+    if (!jobABlock.includes(mig)) {
+      throw new Error(
+        `JOB_A_MISSING_EXPECTED_MIGRATION: Job A migration check must require ${mig}.`,
+      );
+    }
+  }
+
+  return sqlCommands;
+}
+
+export function verifyReadOnlyD1MigrationResponses(input: {
+  tableExistsResponse: unknown;
+  migrationsRowsResponse: unknown;
+  localMigrationFiles?: readonly string[];
+  expectedMigrations?: readonly string[];
+}): string[] {
+  const expected = input.expectedMigrations ?? EXPECTED_APPLIED_MIGRATIONS;
+
+  const parseSingleBatch = (raw: unknown, label: string): Record<string, unknown>[] => {
+    if (!Array.isArray(raw) || raw.length !== 1) {
+      throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Expected single-batch JSON array.`);
+    }
+    const batch = raw[0] as Record<string, unknown> | undefined;
+    if (!batch || batch.success !== true || !Array.isArray(batch.results)) {
+      throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Query did not report success=true with results array.`);
+    }
+    return batch.results as Record<string, unknown>[];
+  };
+
+  const tableRows = parseSingleBatch(input.tableExistsResponse, 'sqlite_master');
+  if (tableRows.length !== 1 || tableRows[0]?.name !== 'd1_migrations') {
+    throw new Error('MISSING_D1_MIGRATIONS_TABLE: d1_migrations table is missing on staging D1.');
+  }
+
+  if (input.localMigrationFiles) {
+    const sortedLocal = [...input.localMigrationFiles].filter((f) => f.endsWith('.sql')).sort();
+    if (
+      sortedLocal.length !== expected.length ||
+      expected.some((name, idx) => sortedLocal[idx] !== name)
+    ) {
+      throw new Error(
+        `LOCAL_MIGRATIONS_MISMATCH: Expected ${JSON.stringify(expected)}, got ${JSON.stringify(sortedLocal)}.`,
+      );
+    }
+  }
+
+  const appliedRows = parseSingleBatch(input.migrationsRowsResponse, 'd1_migrations');
+  const names = appliedRows.map((row) => (typeof row.name === 'string' ? row.name : ''));
+  if (names.some((name) => name.length === 0)) {
+    throw new Error('MALFORMED_D1_MIGRATION_ROW: Found null or empty migration name in d1_migrations.');
+  }
+  if (names.length !== expected.length || expected.some((name, idx) => names[idx] !== name)) {
+    throw new Error(
+      `D1_MIGRATIONS_MISMATCH: Expected ${JSON.stringify(expected)}, got ${JSON.stringify(names)}.`,
+    );
+  }
+  return names;
+}
+
 export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
   if (/\|\|\s*true\b/.test(workflowYaml)) {
     throw new Error('WORKFLOW_FAIL_OPEN_VIOLATION: Found forbidden "|| true" fail-open construct in workflow.');
@@ -330,6 +475,7 @@ export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
   if (/wrangler\s+(deploy|secret\s+put)\b/.test(jobA)) {
     throw new Error('JOB_A_MUTATION_VIOLATION: Job A must remain strictly read-only.');
   }
+  auditJobAMigrationInspectionReadOnly(jobA);
 
   for (const writeJob of [
     'job_b_deploy_staging',
