@@ -2,14 +2,14 @@
 
 - **Project:** RelayNest
 - **Repository:** `HAVENORA1/RelayNest`
-- **Verification Branch:** `verify/phase-1b-staging-harness` (local only; **NOT pushed**, **NOT merged**)
-- **Immutable `main` Baseline:** `05890f7f34627d567445b689896aa5eb5e1e4243`
-- **Previous Harness SHA:** `4f97acb3dc9ae6eb330b4f9401304dc64a2474e6` (report commit `c79af3a914f6f422ce6921fe9743e75b5080d1f9`)
-- **Updated Runnable Harness SHA (`approved_harness_sha`):** `1eea6de6a0cd9cbb1ade61728d65b4c6bb3aee81`
+- **Verification Branch:** `verify/phase-1b-staging-harness`
+- **Immutable `main` Runtime Baseline:** `05890f7f34627d567445b689896aa5eb5e1e4243`
+- **Previous Harness SHA:** `1eea6de6a0cd9cbb1ade61728d65b4c6bb3aee81` (report commit `4cc216de5659b60a8a9eea63043dbd330637cd07`)
+- **Updated Runnable Harness SHA (`approved_harness_sha`):** `2a6db6cddc55cd087b0e49d687cbd12fa738cdeb`
 - **Canonical Workflow YAML (`.github/workflows/phase1b-staging-verify.yml`):**
-  - **Lines:** `1386`
-  - **Bytes:** `64431`
-  - **SHA-256:** `2a95ae8f7c5edd4c77217a073cc69a7bb33cb0f7f2edf6e3ac375f95d1632545`
+  - **Lines:** `1411`
+  - **Bytes:** `65993`
+  - **SHA-256:** `c6c66b6031c8862f458a554cedaabc291a16bb1d3b1b245444ad4c167924e0c3`
 - **Date:** 2026-12-11
 
 ---
@@ -75,7 +75,15 @@
 
 ### 1.7 Workflow Artifact Synchronization & Consistency Verification
 - Added `verifyWorkflowArtifactConsistency()` and `computeSha256Hex()` in `backend/scripts/phase1b-staging/safety.ts`.
-- Synchronized local review docs staging files on disk (`phase-1b/phase1b-staging-verify.yml`, unified patch, report, and index) cleanly to the exact 1,386-line / 64,431-byte canonical workflow (`sha256`: `2a95ae8f7c5edd4c77217a073cc69a7bb33cb0f7f2edf6e3ac375f95d1632545`) without pushing to remote GitHub.
+- Synchronized local review docs artifacts and standalone canonical patch (`05890f7f..HEAD`) cleanly to the exact 1,411-line / 65,993-byte canonical workflow (`sha256`: `c6c66b6031c8862f458a554cedaabc291a16bb1d3b1b245444ad4c167924e0c3`).
+
+### 1.8 Read-Only `SELECT`-Only D1 Migration Inspection (`1eea6de6` -> `2a6db6cd`)
+- Removed `wrangler d1 migrations list --remote` from `job_a_read_only_preflight` (which under `wrangler@4.172.1` issues `CREATE TABLE IF NOT EXISTS "d1_migrations"(...)` before querying applied migrations).
+- Replaced Job A migration verification with strictly read-only `SELECT` queries via `wrangler d1 execute --remote --env staging --json`:
+  1. `SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'd1_migrations';`
+  2. `SELECT id, name FROM d1_migrations ORDER BY id ASC;`
+- Cross-checks local `backend/migrations/*.sql` files and returned `d1_migrations` rows against the exact ordered sequence: `0001_init.sql`, `0002_seed_defaults.sql`, `0003_circuit_window.sql`, `0004_d1_write_budget.sql`. Missing table, missing rows, unexpected rows, local mismatches, or uncertain/malformed responses fail closed (`exit 1`). Zero `CREATE`/`INSERT`/`UPDATE`/`DELETE`/`ALTER`/`DROP` statements appear in Job A, and `CLOUDFLARE_READONLY_API_TOKEN` never requests `D1:Edit`.
+- Added `auditJobAMigrationInspectionReadOnly()` (integrated into `auditWorkflowSecurityPolicy()`), `EXPECTED_APPLIED_MIGRATIONS`, and `verifyReadOnlyD1MigrationResponses()` in `backend/scripts/phase1b-staging/safety.ts`, plus 2 new regression tests in `backend/tests/phase1b-staging-harness.test.ts`.
 
 ---
 
@@ -87,10 +95,11 @@ All checks ran locally in `backend/` **after the final code, workflow, and test 
 | :--- | :--- | :--- |
 | **Standalone Harness `tsc` Emit** | `./node_modules/.bin/tsc scripts/phase1b-staging/*.ts --outDir "$SCRATCH" --rootDir scripts/phase1b-staging --module commonjs --moduleResolution node --target ES2022 --strict --noUncheckedIndexedAccess --esModuleInterop --skipLibCheck` | **PASS** (0 errors; emitted `cli.js`, `common.js`, `job-c-admin.js`, `job-d-provider.js`, `job-e-d1-budget.js`, `safety.js`) |
 | **Repo TypeScript Typecheck** | `pnpm typecheck` (`tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit`) | **PASS** (0 errors) |
-| **Full Vitest Suite** | `pnpm test` (`vitest run`) | **PASS** (**11/11** test files, **70/70** tests passed: **53** existing backend tests + **17** tests in `tests/phase1b-staging-harness.test.ts`; 0 failed, 0 skipped) |
+| **Full Vitest Suite** | `pnpm test` (`vitest run`) | **PASS** (**11/11** test files, **72/72** tests passed: **53** existing backend tests + **19** tests in `tests/phase1b-staging-harness.test.ts`; 0 failed, 0 skipped) |
+| **Workflow YAML Validation** | `js-yaml` `4.3.2` parse of `.github/workflows/phase1b-staging-verify.yml` | **PASS** (`workflow_dispatch`, 7 jobs valid) |
 | **Live Workerd / Cloudflare / Actions** | Not executed | **NOT RUN** (prohibited per task instructions) |
 
-New regression tests added and verified passing in `backend/tests/phase1b-staging-harness.test.ts`:
+New regression tests verified passing in `backend/tests/phase1b-staging-harness.test.ts` (19 total tests):
 1. Existing credentials appearing between Job A preflight and Job B live recheck (`CREDENTIAL_RACE_DETECTED`).
 2. Existing encryption key protection (`halt_if_existing_key`, `preserve_existing_key`, non-zero credential block, write-freeze check).
 3. `OWNER_ADMIN_TOKEN_HASH` invalidation failure handling and owner re-bootstrap guidance (`invalidateAdminTokenFailClosed`).
@@ -100,23 +109,24 @@ New regression tests added and verified passing in `backend/tests/phase1b-stagin
 7. Abrupt cancellation incomplete-run detection, evidence preservation before cleanup, explicit owner auth enforcement, exact-ID recovery, and `_p1b_`-prefixed unrelated row preservation (`recoverIncompleteRun`).
 8. Harness `git fetch` failure, untracked files, executable mode `100755`, and runtime/migration diff rejection (`verifyHarnessCheckoutScope`).
 9. Canonical vs stale workflow YAML artifact consistency check (`verifyWorkflowArtifactConsistency`).
+10. Job A pure `SELECT`-only D1 migration inspection enforcement (rejecting `wrangler d1 migrations list`, `D1:Edit`, write/DDL keywords, stacked SQL) and fail-closed verification on missing table, missing/unexpected rows, local mismatch, and uncertain D1 query responses (`auditJobAMigrationInspectionReadOnly`, `verifyReadOnlyD1MigrationResponses`).
 
 ---
 
 ## 3. Remaining Blockers Before Live Staging Execution
 
-1. **GitHub Environments & Secret Split Prerequisite:** Owner (`HAVENORA1`) must create GitHub Environment `staging` with required reviewer `HAVENORA1`, add read-only `CLOUDFLARE_READONLY_API_TOKEN` (for Job A scope), and add write-scoped `CLOUDFLARE_STAGING_WRITE_API_TOKEN` + dedicated `STAGING_CREDENTIAL_ENCRYPTION_KEY` strictly inside `environment: staging` when ready to authorize live runs. Also confirm whether Cloudflare `D1:Read` permits read-only `wrangler d1 execute --command "SELECT ..."` or if Job A SQL reads should be queried via CF REST/read scope during first Job A run.
+1. **GitHub Read-Only Secret Prerequisite:** Repository secret `CLOUDFLARE_READONLY_API_TOKEN` (`Account Settings:Read`, `Workers Scripts:Read`, `Workers KV Storage:Read`, `D1:Read`) must be added before running `Job A` (GitHub `staging` Environment with required reviewer `HAVENORA1` is configured; `CLOUDFLARE_STAGING_WRITE_API_TOKEN` + `STAGING_CREDENTIAL_ENCRYPTION_KEY` remain excluded until Jobs B–G authorization).
 2. **External Mock Origin Prerequisite:** Owner must provide an HTTPS port-443 `mock_provider_base_url` before running `full_staging_verify`.
 3. **Owner Isolation Confirmation for Job E:** Because `relaynest-db-staging` is shared if no second staging D1 is bound, Job E remains skipped unless the owner explicitly confirms both `confirm_staging_write_freeze=YES_STAGING_EXCLUSIVE_FREEZE` and `confirm_isolated_staging_d1=true`.
-4. **Live Linux `ubuntu-latest` Workflow Execution:** Real `wrangler` CLI and Cloudflare API behavior remains unexecuted pending owner review and branch push authorization.
+4. **Live Linux `ubuntu-latest` Workflow Execution:** Real `wrangler` CLI and Cloudflare API behavior remains unexecuted pending owner authorization to trigger `Job A`.
 
 ---
 
 ## 4. Baseline, Non-Mutation & Compliance Confirmations
 
-- **Runnable Harness SHA (`verify/phase-1b-staging-harness`):** `1eea6de6a0cd9cbb1ade61728d65b4c6bb3aee81`
-- **Workflow YAML SHA-256 (`.github/workflows/phase1b-staging-verify.yml`):** `2a95ae8f7c5edd4c77217a073cc69a7bb33cb0f7f2edf6e3ac375f95d1632545` (`1386` lines, `64431` bytes)
-- **Confirmation `main` unchanged:** `git rev-parse main` == `05890f7f34627d567445b689896aa5eb5e1e4243`; zero commits pushed or merged.
+- **Runnable Harness SHA (`verify/phase-1b-staging-harness`):** `2a6db6cddc55cd087b0e49d687cbd12fa738cdeb`
+- **Workflow YAML SHA-256 (`.github/workflows/phase1b-staging-verify.yml`):** `c6c66b6031c8862f458a554cedaabc291a16bb1d3b1b245444ad4c167924e0c3` (`1411` lines, `65993` bytes)
+- **Authoritative Backend Runtime Baseline (`APPROVED_BACKEND_SHA`):** `05890f7f34627d567445b689896aa5eb5e1e4243`
 - **Confirmation frozen paths unchanged:** `backend/src/**` (0 edits), `backend/migrations/**` (only `0001_init.sql`–`0004_d1_write_budget.sql`; no `0005_accounts.sql`), `docs/00-master-spec.md` (`sha256` `cd563628a2f70467258a357a45fc02c19390159953bb8a6558793975471ef1ef`), `.github/workflows/staging-verify.yml`, `.github/workflows/backend-ci.yml`, Flutter/`HAVENORA1/Tikala`, and Account Architecture are all untouched.
 - **Confirmation no Cloudflare mutations:** Zero Wrangler secret puts, D1 writes/migrations, KV writes, real provider calls, or API requests were executed.
 - **Confirmation no deployment:** Zero GitHub Actions workflows were triggered and zero Workers were deployed.
