@@ -1,4 +1,8 @@
 import { UsageRepository, type GatewayRequestRow, type UsageEventRow } from '../repositories/usage.repository';
+import {
+  sliceCompositeCursorPage,
+  type PaginationCursor,
+} from '../middleware/validation.middleware';
 import { safeLog } from '../utils/redact';
 import { utcDateString } from '../utils/time';
 
@@ -47,12 +51,40 @@ export class UsageService {
     };
   }
 
-  async listEvents(limit = 50, cursorCreatedAt?: number) {
-    const rows = await this.usageRepo.listUsageEvents(limit, cursorCreatedAt);
-    const nextCursor = rows.length === limit ? String(rows[rows.length - 1]!.created_at) : null;
+  async listEvents(limit = 50, cursor?: PaginationCursor | number) {
+    const rows = await this.usageRepo.listUsageEvents(limit + 1, cursor);
+    return sliceCompositeCursorPage(rows, limit);
+  }
+
+  async listRequests(params: {
+    limit?: number;
+    cursor?: PaginationCursor | number;
+    status?: GatewayRequestRow['status'];
+    clientId?: string;
+    model?: string;
+    sinceMs?: number;
+  }) {
+    const limit = params.limit ?? 50;
+    const rows = await this.usageRepo.listGatewayRequests({
+      ...params,
+      limit: limit + 1,
+    });
+    const page = sliceCompositeCursorPage(rows, limit);
     return {
-      items: rows,
-      next_cursor: nextCursor,
+      items: page.items.map((r) => ({
+        request_id: r.id,
+        id: r.id,
+        client_id: r.client_id,
+        model_requested: r.model_requested,
+        model_resolved: r.model_resolved,
+        status: r.status,
+        http_status: r.http_status,
+        attempts: r.attempts,
+        error_code: r.error_code,
+        duration_ms: r.duration_ms,
+        created_at: r.created_at,
+      })),
+      next_cursor: page.next_cursor,
     };
   }
 }

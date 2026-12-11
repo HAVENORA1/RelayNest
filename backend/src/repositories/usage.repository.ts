@@ -1,4 +1,9 @@
 import type { MetricStatus } from '../types';
+import {
+  buildCompositeCursorClause,
+  type PaginationCursor,
+} from '../middleware/validation.middleware';
+import { utcDateString } from '../utils/time';
 
 export interface GatewayRequestRow {
   id: string;
@@ -282,16 +287,65 @@ export class UsageRepository {
     return res.results as never;
   }
 
-  async listUsageEvents(limit: number, cursorCreatedAt?: number): Promise<UsageEventRow[]> {
-    if (cursorCreatedAt !== undefined) {
+  async listGatewayRequests(params: {
+    limit: number;
+    cursor?: PaginationCursor | number;
+    status?: GatewayRequestRow['status'];
+    clientId?: string;
+    model?: string;
+    sinceMs?: number;
+  }): Promise<GatewayRequestRow[]> {
+    const conditions: string[] = [];
+    const bindParams: unknown[] = [];
+
+    const cursorClause = buildCompositeCursorClause(params.cursor);
+    if (cursorClause.sql) {
+      conditions.push(cursorClause.sql);
+      bindParams.push(...cursorClause.params);
+    }
+    if (params.status) {
+      conditions.push('status = ?');
+      bindParams.push(params.status);
+    }
+    if (params.clientId) {
+      conditions.push('client_id = ?');
+      bindParams.push(params.clientId);
+    }
+    if (params.model) {
+      conditions.push('(model_resolved = ? OR model_requested = ?)');
+      bindParams.push(params.model, params.model);
+    }
+    if (params.sinceMs !== undefined) {
+      conditions.push('created_at >= ?');
+      bindParams.push(params.sinceMs);
+    }
+
+    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const res = await this.db
+      .prepare(
+        `SELECT id, client_id, model_requested, model_resolved, status,
+                http_status, attempts, error_code, duration_ms, created_at
+         FROM gateway_requests
+         ${whereClause}
+         ORDER BY created_at DESC, id DESC
+         LIMIT ?`,
+      )
+      .bind(...bindParams, params.limit)
+      .all<GatewayRequestRow>();
+    return res.results;
+  }
+
+  async listUsageEvents(limit: number, cursor?: PaginationCursor | number): Promise<UsageEventRow[]> {
+    const cursorClause = buildCompositeCursorClause(cursor);
+    if (cursorClause.sql) {
       const res = await this.db
         .prepare(
           `SELECT * FROM usage_events
-           WHERE created_at < ?
+           WHERE ${cursorClause.sql}
            ORDER BY created_at DESC, id DESC
            LIMIT ?`,
         )
-        .bind(cursorCreatedAt, limit)
+        .bind(...cursorClause.params, limit)
         .all<UsageEventRow>();
       return res.results;
     }
@@ -306,48 +360,30 @@ export class UsageRepository {
     groupBy: 'provider' | 'model' | 'credential' | 'day',
     sinceMs?: number,
   ): Promise<Array<Record<string, unknown>>> {
-    if (groupBy === 'day') {
-      const res = await this.db
-        .prepare(
-          `SELECT date,
-                  SUM(attempts_count) AS attempts_count,
-                  SUM(success_count) AS success_count,
-                  SUM(failure_count) AS failure_count,
-                  SUM(provider_rate_limit_count) AS provider_rate_limit_count,
-                  SUM(provider_input_tokens) AS provider_input_tokens,
-                  SUM(provider_output_tokens) AS provider_output_tokens,
-                  SUM(provider_total_tokens) AS provider_total_tokens,
-                  SUM(estimated_input_tokens) AS estimated_input_tokens,
-                  SUM(estimated_output_tokens) AS estimated_output_tokens,
-                  SUM(estimated_total_tokens) AS estimated_total_tokens
-           FROM usage_daily
-           GROUP BY date
-           ORDER BY date DESC`,
-        )
-        .all();
-      return res.results;
-    }
-
-    if (groupBy === 'provider' || groupBy === 'credential') {
-      const col = groupBy === 'provider' ? 'provider_id' : 'credential_id';
-      const res = await this.db
-        .prepare(
-          `SELECT ${col},
-                  SUM(attempts_count) AS attempts_count,
-                  SUM(success_count) AS success_count,
-                  SUM(failure_count) AS failure_count,
-                  SUM(provider_rate_limit_count) AS provider_rate_limit_count,
-                  SUM(provider_input_tokens) AS provider_input_tokens,
-                  SUM(provider_output_tokens) AS provider_output_tokens,
-                  SUM(provider_total_tokens) AS provider_total_tokens,
-                  SUM(estimated_input_tokens) AS estimated_input_tokens,
-                  SUM(estimated_output_tokens) AS estimated_output_tokens,
-                  SUM(estimated_total_tokens) AS estimated_total_tokens
-           FROM usage_daily
-           GROUP BY ${col}
-           ORDER BY attempts_count DESC`,
-        )
-        .all();
+    if (groupBy === 'day' || groupBy === 'provider' || groupBy === 'credential') {
+      const col =
+        groupBy === 'day' ? 'date' : groupBy === 'provider' ? 'provider_id' : 'credential_id';
+      const sinceDate = sinceMs !== undefined ? utcDateString(sinceMs) : undefined;
+      const whereClause = sinceDate !== undefined ? 'WHERE date >= ?' : '';
+      const orderBy = groupBy === 'day' ? 'date DESC' : `attempts_count DESC, ${col} ASC`;
+      const stmt = this.db.prepare(
+        `SELECT ${col},
+                SUM(attempts_count) AS attempts_count,
+                SUM(success_count) AS success_count,
+                SUM(failure_count) AS failure_count,
+                SUM(provider_rate_limit_count) AS provider_rate_limit_count,
+                SUM(provider_input_tokens) AS provider_input_tokens,
+                SUM(provider_output_tokens) AS provider_output_tokens,
+                SUM(provider_total_tokens) AS provider_total_tokens,
+                SUM(estimated_input_tokens) AS estimated_input_tokens,
+                SUM(estimated_output_tokens) AS estimated_output_tokens,
+                SUM(estimated_total_tokens) AS estimated_total_tokens
+         FROM usage_daily
+         ${whereClause}
+         GROUP BY ${col}
+         ORDER BY ${orderBy}`,
+      );
+      const res = sinceDate !== undefined ? await stmt.bind(sinceDate).all() : await stmt.all();
       return res.results;
     }
 

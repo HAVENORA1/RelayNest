@@ -4,7 +4,7 @@ import type {
   ExtractedQuotaSnapshot,
 } from './adapter.interface';
 import { OpenAICompatibleAdapter } from './openai-compatible.adapter';
-import { buildAuthHeaders, joinProviderUrl } from './normalize';
+import { buildAuthHeaders, executeHttpConnectionTest, joinProviderUrl } from './normalize';
 
 export class OpenRouterAdapter extends OpenAICompatibleAdapter {
   override readonly providerKey = 'openrouter';
@@ -32,56 +32,46 @@ export class OpenRouterAdapter extends OpenAICompatibleAdapter {
   }
 
   override async testConnection(ctx: AdapterExecutionContext, signal?: AbortSignal): Promise<AdapterTestResult> {
-    const start = Date.now();
-    const url = joinProviderUrl(ctx.provider.baseUrl, '/key');
-    const headers = buildAuthHeaders(ctx);
-    delete headers['content-type'];
-
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: signal ?? AbortSignal.timeout(ctx.provider.timeoutMs),
-    });
-
-    const latencyMs = Date.now() - start;
-    if (res.status >= 300 && res.status < 400) {
-      return { ok: false, latencyMs, messageSafe: 'OpenRouter returned an unexpected redirect.' };
-    }
-    const text = await res.text();
-    if (!res.ok) {
-      const classified = this.classifyError(ctx, res.status, res.headers, text);
-      return { ok: false, latencyMs, messageSafe: classified.messageSafe };
-    }
-
-    const quotaSnapshots: ExtractedQuotaSnapshot[] = [...this.extractQuotaSnapshots(res.headers)];
-    try {
-      const parsed = JSON.parse(text) as { data?: Record<string, unknown> };
-      const data = parsed.data;
-      if (data && typeof data === 'object') {
-        const limitVal = typeof data.limit === 'number' ? data.limit : null;
-        const remainingVal = typeof data.limit_remaining === 'number' ? data.limit_remaining : null;
-        if (limitVal !== null || remainingVal !== null) {
-          quotaSnapshots.push({
-            metric: 'requests',
-            period: 'unknown',
-            limitValue: limitVal,
-            remainingValue: remainingVal,
-            resetAt: null,
-            source: 'provider_api',
-          });
+    return executeHttpConnectionTest({
+      ctx,
+      path: '/key',
+      redirectMessage: 'OpenRouter returned an unexpected redirect.',
+      signal,
+      classifyError: (status, headers, text) => this.classifyError(ctx, status, headers, text),
+      onSuccess: (res, text, latencyMs) => {
+        const quotaSnapshots: ExtractedQuotaSnapshot[] = [...this.extractQuotaSnapshots(res.headers)];
+        try {
+          const parsed = JSON.parse(text) as { data?: Record<string, unknown> };
+          const data = parsed.data;
+          if (data && typeof data === 'object') {
+            const limitVal = typeof data.limit === 'number' ? data.limit : null;
+            const remainingVal = typeof data.limit_remaining === 'number' ? data.limit_remaining : null;
+            if (limitVal !== null || remainingVal !== null) {
+              quotaSnapshots.push({
+                metric: 'requests',
+                period: 'unknown',
+                limitValue: limitVal,
+                remainingValue: remainingVal,
+                resetAt: null,
+                source: 'provider_api',
+              });
+            }
+          }
+        } catch {
+          // Non-JSON /key response still confirms connectivity if 2xx
         }
-      }
-    } catch {
-      // Non-JSON /key response still confirms connectivity if 2xx
-    }
 
-    return {
-      ok: true,
-      latencyMs,
-      messageSafe: `Connected to OpenRouter (${res.status})`,
-      quotaSnapshots: quotaSnapshots.length > 0 ? quotaSnapshots : undefined,
-    };
+        return {
+          ok: true,
+          supported: true,
+          outcome: 'ok',
+          providerStatus: res.status,
+          latencyMs,
+          messageSafe: `Connected to OpenRouter (${res.status})`,
+          quotaSnapshots: quotaSnapshots.length > 0 ? quotaSnapshots : undefined,
+        };
+      },
+    });
   }
 
   protected override inferCostHint(item: Record<string, unknown>): 'free' | 'paid' | 'unknown' {

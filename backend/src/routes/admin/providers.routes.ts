@@ -60,6 +60,12 @@ export function createAdminProvidersRoutes(): Hono<{
     return c.json({ data: result }, 200);
   });
 
+  router.post('/providers/:id/reset-health', async (c) => {
+    const { services } = createContainer(c.env);
+    const updated = await services.providers.resetHealth(c.req.param('id'));
+    return c.json({ data: updated }, 200);
+  });
+
   router.get('/providers/:id/remote-models', async (c) => {
     const { services } = createContainer(c.env);
     const result = await services.providers.listRemoteModels(

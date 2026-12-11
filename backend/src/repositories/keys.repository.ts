@@ -75,6 +75,29 @@ export class KeysRepository {
     return (res.meta.changes ?? 0) > 0;
   }
 
+  async update(
+    id: string,
+    patch: { label?: string; enabled?: number; rate_limit_per_min?: number | null },
+  ): Promise<void> {
+    const existing = await this.findById(id);
+    if (!existing) return;
+    await this.db
+      .prepare(
+        `UPDATE gateway_clients SET
+          label = ?, enabled = ?, rate_limit_per_min = ?
+         WHERE id = ?`,
+      )
+      .bind(
+        patch.label ?? existing.label,
+        patch.enabled ?? existing.enabled,
+        patch.rate_limit_per_min === undefined
+          ? existing.rate_limit_per_min
+          : patch.rate_limit_per_min,
+        id,
+      )
+      .run();
+  }
+
   async rotateAtomic(oldId: string, revokedAt: number, replacement: GatewayClientRow): Promise<void> {
     await this.db.batch([
       this.db

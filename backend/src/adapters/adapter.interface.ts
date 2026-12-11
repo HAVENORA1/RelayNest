@@ -81,8 +81,25 @@ export interface ExtractedQuotaSnapshot {
   source: 'provider_header' | 'provider_api';
 }
 
+export type AdapterTestOutcome =
+  | 'ok'
+  | 'unsupported'
+  | 'auth_failed'
+  | 'rate_limited'
+  | 'upstream_unavailable'
+  | 'timeout'
+  | 'network_error'
+  | 'redirect'
+  | 'error';
+
 export interface AdapterTestResult {
   ok: boolean;
+  supported?: boolean;
+  outcome?: AdapterTestOutcome;
+  providerStatus?: number;
+  providerCode?: string;
+  retryAfterSeconds?: number;
+  credentialInvalid?: boolean;
   latencyMs: number;
   messageSafe: string;
   quotaSnapshots?: ExtractedQuotaSnapshot[];

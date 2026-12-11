@@ -12,8 +12,8 @@ export function createAdminAuditRoutes(): Hono<{
   router.get('/audit', async (c) => {
     const { services } = createContainer(c.env);
     const { limit, cursor } = parsePaginationQuery(c.req.url);
-    const rows = await services.audit.list(limit, cursor);
-    const items = rows.map((row) => {
+    const page = await services.audit.listPage(limit, cursor);
+    const items = page.items.map((row) => {
       let safeMetadata: Record<string, unknown> = {};
       try {
         safeMetadata = JSON.parse(row.safe_metadata_json) as Record<string, unknown>;
@@ -30,9 +30,7 @@ export function createAdminAuditRoutes(): Hono<{
         created_at: row.created_at,
       };
     });
-    const nextCursor =
-      rows.length === limit ? String(rows[rows.length - 1]!.created_at) : null;
-    return c.json({ data: { items, next_cursor: nextCursor } }, 200);
+    return c.json({ data: { items, next_cursor: page.next_cursor } }, 200);
   });
 
   return router;
