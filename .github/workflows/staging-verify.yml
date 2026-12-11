@@ -15,6 +15,9 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
     steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
       - name: Verify Cloudflare Staging Secrets Are Present
         shell: bash
         run: |
@@ -22,9 +25,6 @@ jobs:
             echo "ERROR: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be set in GitHub Actions Secrets."
             exit 1
           fi
-
-      - name: Checkout branch
-        uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,6 +35,7 @@ jobs:
         run: npm install -g pnpm@12.22.0
 
       - name: Install dependencies
+        id: install
         run: pnpm install --frozen-lockfile
 
       - name: Verify Staging D1 Identity & Isolation Before Migration 0004
@@ -100,7 +101,7 @@ jobs:
           node "$RUNNER_TEMP/verify-staging-d1-budget.mjs"
 
       - name: Post-Run Non-Destructive Staging DB Count Check
-        if: always()
+        if: always() && steps.install.outcome == 'success'
         run: |
           pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging --json \
             --command "SELECT (SELECT COUNT(*) FROM providers) AS providers, (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups, (SELECT COUNT(*) FROM models) AS models, (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients, (SELECT COUNT(*) FROM settings) AS settings;"
