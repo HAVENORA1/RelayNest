@@ -392,8 +392,40 @@ jobs:
           INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
             --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress' ORDER BY created_at DESC;")
           INCOMPLETE_CNT=$(node -e '
-            const data = JSON.parse(process.argv[1]);
-            const rows = data?.[0]?.results || [];
+            let data;
+            try {
+              data = JSON.parse(process.argv[1]);
+            } catch (err) {
+              console.error("ERROR: Malformed JSON reading incomplete staging runs:", err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            }
+            if (!Array.isArray(data) || data.length !== 1) {
+              console.error("ERROR: Expected single D1 response batch for incomplete runs check.");
+              process.exit(1);
+            }
+            const batch = data[0];
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results)) {
+              console.error("ERROR: Uncertain D1 query response reading incomplete staging runs.");
+              process.exit(1);
+            }
+            const rows = batch.results;
+            for (const row of rows) {
+              if (
+                !row ||
+                typeof row !== "object" ||
+                Array.isArray(row) ||
+                typeof row.id !== "string" ||
+                row.id.trim().length === 0 ||
+                typeof row.resource_id !== "string" ||
+                row.resource_id.trim().length === 0 ||
+                typeof row.created_at !== "number" ||
+                !Number.isSafeInteger(row.created_at) ||
+                row.created_at < 0
+              ) {
+                console.error("ERROR: Malformed incomplete-run row returned from D1:", JSON.stringify(row));
+                process.exit(1);
+              }
+            }
             if (rows.length > 0) {
               console.error("INCOMPLETE STAGING RUNS DETECTED:", JSON.stringify(rows));
             }
@@ -420,11 +452,53 @@ jobs:
               (SELECT COUNT(*) FROM settings) AS settings;")
           echo "$COUNTS_JSON"
           BASELINE_COUNTS_LINE=$(node -e '
-            const data = JSON.parse(process.argv[1]);
-            const row = data?.[0]?.results?.[0];
-            if (!row || typeof row.credentials !== "number" || !Number.isInteger(row.credentials)) {
-              console.error("Failed to read integer counts row from D1.");
+            let data;
+            try {
+              data = JSON.parse(process.argv[1]);
+            } catch (err) {
+              console.error("ERROR: Malformed JSON reading D1 table counts:", err instanceof Error ? err.message : String(err));
               process.exit(1);
+            }
+            if (!Array.isArray(data) || data.length !== 1) {
+              console.error("ERROR: Expected single D1 response batch for table counts.");
+              process.exit(1);
+            }
+            const batch = data[0];
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
+              console.error("ERROR: Uncertain or missing table-counts row from D1.");
+              process.exit(1);
+            }
+            const row = batch.results[0];
+            const expectedFields = [
+              "providers",
+              "credentials",
+              "fallback_groups",
+              "models",
+              "gateway_clients",
+              "gateway_requests",
+              "usage_events",
+              "usage_daily",
+              "audit_events",
+              "alert_events",
+              "hosting_metrics",
+              "d1_write_budget_daily",
+              "active_reservations",
+              "settings",
+            ];
+            if (!row || typeof row !== "object" || Array.isArray(row)) {
+              console.error("ERROR: Malformed table-counts object from D1.");
+              process.exit(1);
+            }
+            for (const field of expectedFields) {
+              if (
+                !Object.prototype.hasOwnProperty.call(row, field) ||
+                typeof row[field] !== "number" ||
+                !Number.isSafeInteger(row[field]) ||
+                row[field] < 0
+              ) {
+                console.error(`ERROR: Missing or invalid non-negative integer count for "${field}":`, row[field]);
+                process.exit(1);
+              }
             }
             console.log(JSON.stringify(row));
           ' "$COUNTS_JSON")
@@ -436,13 +510,53 @@ jobs:
             echo "EOF_COUNTS"
           } >> "$GITHUB_OUTPUT"
 
-          SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
-            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
-              const fs = require("fs");
-              const data = JSON.parse(fs.readFileSync(0, "utf8"));
-              const rows = data?.[0]?.results || [];
-              process.stdout.write(JSON.stringify(rows));
-            ')
+          RAW_SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT key, value_json FROM settings ORDER BY key ASC;")
+          SETTINGS_JSON=$(node -e '
+            let data;
+            try {
+              data = JSON.parse(process.argv[1]);
+            } catch (err) {
+              console.error("ERROR: Malformed JSON reading D1 settings:", err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            }
+            if (!Array.isArray(data) || data.length !== 1) {
+              console.error("ERROR: Expected single D1 response batch for settings.");
+              process.exit(1);
+            }
+            const batch = data[0];
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results)) {
+              console.error("ERROR: Uncertain D1 query response reading settings.");
+              process.exit(1);
+            }
+            const seenKeys = new Set();
+            for (const row of batch.results) {
+              if (
+                !row ||
+                typeof row !== "object" ||
+                Array.isArray(row) ||
+                typeof row.key !== "string" ||
+                row.key.trim().length === 0 ||
+                typeof row.value_json !== "string" ||
+                row.value_json.trim().length === 0
+              ) {
+                console.error("ERROR: Malformed settings row returned from D1:", JSON.stringify(row));
+                process.exit(1);
+              }
+              if (seenKeys.has(row.key)) {
+                console.error("ERROR: Duplicate settings key returned from D1:", row.key);
+                process.exit(1);
+              }
+              seenKeys.add(row.key);
+              try {
+                JSON.parse(row.value_json);
+              } catch (err) {
+                console.error(`ERROR: Invalid JSON in settings.value_json for "${row.key}":`, err instanceof Error ? err.message : String(err));
+                process.exit(1);
+              }
+            }
+            process.stdout.write(JSON.stringify(batch.results));
+          ' "$RAW_SETTINGS_JSON")
           {
             echo "baseline_settings_json<<EOF_SETTINGS"
             echo "$SETTINGS_JSON"

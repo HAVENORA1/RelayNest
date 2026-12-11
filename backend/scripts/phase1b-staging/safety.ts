@@ -397,7 +397,63 @@ export function auditJobAMigrationInspectionReadOnly(jobABlock: string): string[
     }
   }
 
+  if (/\?\.\[\s*0\s*\]\s*\?\.\s*results\b|\bresults\s*\|\|\s*\[\s*\]/i.test(jobABlock)) {
+    throw new Error(
+      'JOB_A_FAIL_OPEN_D1_PARSE_VIOLATION: Job A D1 parsers must fail closed without "?.[0]?.results" or "results || []" fallbacks.',
+    );
+  }
+
   return sqlCommands;
+}
+
+export const EXPECTED_BASELINE_COUNT_FIELDS = [
+  'providers',
+  'credentials',
+  'fallback_groups',
+  'models',
+  'gateway_clients',
+  'gateway_requests',
+  'usage_events',
+  'usage_daily',
+  'audit_events',
+  'alert_events',
+  'hosting_metrics',
+  'd1_write_budget_daily',
+  'active_reservations',
+  'settings',
+] as const;
+
+export type BaselineCountField = (typeof EXPECTED_BASELINE_COUNT_FIELDS)[number];
+
+export interface IncompleteRunRow {
+  id: string;
+  resource_id: string;
+  created_at: number;
+}
+
+export interface SettingSnapshotRow {
+  key: string;
+  value_json: string;
+}
+
+function parseSingleD1SuccessBatch(raw: unknown, label: string): Record<string, unknown>[] {
+  let decoded = raw;
+  if (typeof raw === 'string') {
+    try {
+      decoded = JSON.parse(raw);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`MALFORMED_D1_JSON (${label}): ${detail}`);
+    }
+  }
+  if (!Array.isArray(decoded) || decoded.length !== 1) {
+    throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Expected single-batch JSON array.`);
+  }
+  const batch = decoded[0] as Record<string, unknown> | undefined;
+  if (!batch || typeof batch !== 'object' || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results)) {
+    throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Query did not report success=true with results array.`);
+  }
+  return batch.results as Record<string, unknown>[];
 }
 
 export function verifyReadOnlyD1MigrationResponses(input: {
@@ -408,18 +464,7 @@ export function verifyReadOnlyD1MigrationResponses(input: {
 }): string[] {
   const expected = input.expectedMigrations ?? EXPECTED_APPLIED_MIGRATIONS;
 
-  const parseSingleBatch = (raw: unknown, label: string): Record<string, unknown>[] => {
-    if (!Array.isArray(raw) || raw.length !== 1) {
-      throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Expected single-batch JSON array.`);
-    }
-    const batch = raw[0] as Record<string, unknown> | undefined;
-    if (!batch || batch.success !== true || !Array.isArray(batch.results)) {
-      throw new Error(`UNCERTAIN_D1_RESPONSE (${label}): Query did not report success=true with results array.`);
-    }
-    return batch.results as Record<string, unknown>[];
-  };
-
-  const tableRows = parseSingleBatch(input.tableExistsResponse, 'sqlite_master');
+  const tableRows = parseSingleD1SuccessBatch(input.tableExistsResponse, 'sqlite_master');
   if (tableRows.length !== 1 || tableRows[0]?.name !== 'd1_migrations') {
     throw new Error('MISSING_D1_MIGRATIONS_TABLE: d1_migrations table is missing on staging D1.');
   }
@@ -436,7 +481,7 @@ export function verifyReadOnlyD1MigrationResponses(input: {
     }
   }
 
-  const appliedRows = parseSingleBatch(input.migrationsRowsResponse, 'd1_migrations');
+  const appliedRows = parseSingleD1SuccessBatch(input.migrationsRowsResponse, 'd1_migrations');
   const names = appliedRows.map((row) => (typeof row.name === 'string' ? row.name : ''));
   if (names.some((name) => name.length === 0)) {
     throw new Error('MALFORMED_D1_MIGRATION_ROW: Found null or empty migration name in d1_migrations.');
@@ -447,6 +492,95 @@ export function verifyReadOnlyD1MigrationResponses(input: {
     );
   }
   return names;
+}
+
+export function parseJobAIncompleteRunsResponse(rawJsonOrParsed: unknown): IncompleteRunRow[] {
+  const rows = parseSingleD1SuccessBatch(rawJsonOrParsed, 'incomplete_runs');
+  const parsedRows: IncompleteRunRow[] = [];
+  for (const row of rows) {
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      Array.isArray(row) ||
+      typeof row.id !== 'string' ||
+      row.id.trim().length === 0 ||
+      typeof row.resource_id !== 'string' ||
+      row.resource_id.trim().length === 0 ||
+      typeof row.created_at !== 'number' ||
+      !Number.isSafeInteger(row.created_at) ||
+      row.created_at < 0
+    ) {
+      throw new Error(
+        `MALFORMED_INCOMPLETE_RUN_ROW: Invalid incomplete-run row: ${JSON.stringify(row)}`,
+      );
+    }
+    parsedRows.push({
+      id: row.id,
+      resource_id: row.resource_id,
+      created_at: row.created_at,
+    });
+  }
+  return parsedRows;
+}
+
+export function parseJobATableCountsResponse(
+  rawJsonOrParsed: unknown,
+): Record<BaselineCountField, number> {
+  const rows = parseSingleD1SuccessBatch(rawJsonOrParsed, 'table_counts');
+  if (rows.length !== 1) {
+    throw new Error(`UNCERTAIN_D1_RESPONSE (table_counts): Expected 1 row, got ${rows.length}.`);
+  }
+  const row = rows[0];
+  if (!row || typeof row !== 'object' || Array.isArray(row)) {
+    throw new Error('MALFORMED_TABLE_COUNTS_ROW: Expected plain object row.');
+  }
+  const out = {} as Record<BaselineCountField, number>;
+  for (const field of EXPECTED_BASELINE_COUNT_FIELDS) {
+    const val = (row as Record<string, unknown>)[field];
+    if (
+      !Object.prototype.hasOwnProperty.call(row, field) ||
+      typeof val !== 'number' ||
+      !Number.isSafeInteger(val) ||
+      val < 0
+    ) {
+      throw new Error(
+        `INVALID_TABLE_COUNT: Field "${field}" must be a non-negative integer, got ${JSON.stringify(val)}.`,
+      );
+    }
+    out[field] = val;
+  }
+  return out;
+}
+
+export function parseJobASettingsResponse(rawJsonOrParsed: unknown): SettingSnapshotRow[] {
+  const rows = parseSingleD1SuccessBatch(rawJsonOrParsed, 'settings');
+  const seenKeys = new Set<string>();
+  const out: SettingSnapshotRow[] = [];
+  for (const row of rows) {
+    if (
+      !row ||
+      typeof row !== 'object' ||
+      Array.isArray(row) ||
+      typeof row.key !== 'string' ||
+      row.key.trim().length === 0 ||
+      typeof row.value_json !== 'string' ||
+      row.value_json.trim().length === 0
+    ) {
+      throw new Error(`MALFORMED_SETTINGS_ROW: Invalid settings row: ${JSON.stringify(row)}`);
+    }
+    if (seenKeys.has(row.key)) {
+      throw new Error(`DUPLICATE_SETTINGS_KEY: Duplicate setting key "${row.key}".`);
+    }
+    seenKeys.add(row.key);
+    try {
+      JSON.parse(row.value_json);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`MALFORMED_SETTINGS_VALUE_JSON: Invalid JSON for "${row.key}": ${detail}`);
+    }
+    out.push({ key: row.key, value_json: row.value_json });
+  }
+  return out;
 }
 
 export function auditWorkflowSecurityPolicy(workflowYaml: string): void {

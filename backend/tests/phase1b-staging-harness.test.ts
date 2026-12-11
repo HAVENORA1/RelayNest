@@ -23,8 +23,12 @@ import {
   auditWorkflowSecurityPolicy,
   evaluateEncryptionKeyLifecycle,
   EXPECTED_APPLIED_MIGRATIONS,
+  EXPECTED_BASELINE_COUNT_FIELDS,
   extractJobBlock,
   invalidateAdminTokenFailClosed,
+  parseJobAIncompleteRunsResponse,
+  parseJobASettingsResponse,
+  parseJobATableCountsResponse,
   verifyHarnessCheckoutScope,
   verifyReadOnlyD1MigrationResponses,
   verifyWorkflowArtifactConsistency,
@@ -955,5 +959,214 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
         localMigrationFiles: [...EXPECTED_APPLIED_MIGRATIONS, '0005_accounts.sql'],
       }),
     ).toThrow(/LOCAL_MIGRATIONS_MISMATCH/);
+  });
+
+  it('fails closed on unsuccessful, malformed, missing, negative, or duplicate Job A db_inspect D1 responses', async () => {
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+
+    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
+    const workflowYaml = await fs.readFile(wfPath, 'utf8');
+    const jobA = extractJobBlock(workflowYaml, 'job_a_read_only_preflight');
+
+    // Audit rule must forbid fail-open D1 fallback syntax in Job A
+    expect(() => auditWorkflowSecurityPolicy(workflowYaml)).not.toThrow();
+    const failOpenIncompleteYaml = workflowYaml.replace(
+      'const batch = data[0];',
+      'const rowsFallback = data?.[0]?.results || [];\n            const batch = data[0];',
+    );
+    expect(() => auditWorkflowSecurityPolicy(failOpenIncompleteYaml)).toThrow(
+      /JOB_A_FAIL_OPEN_D1_PARSE_VIOLATION/,
+    );
+
+    const extractInlineScript = (marker: string, argName: string): string => {
+      const escapedMarker = marker.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const escapedArg = argName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp(`${escapedMarker}=\\$\\(node -e '([\\s\\S]*?)' "\\$${escapedArg}"\\)`);
+      const match = jobA.match(re);
+      if (!match?.[1]) {
+        throw new Error(`Could not extract inline script for ${marker}`);
+      }
+      return match[1];
+    };
+
+    class ProcessExitSignal extends Error {
+      constructor(public readonly code: number, public readonly stderr: string) {
+        super(`EXITED_${code}: ${stderr}`);
+      }
+    }
+
+    const runInline = (script: string, payload: string): string => {
+      let stdout = '';
+      let stderr = '';
+      const mockProcess = {
+        argv: ['node', payload],
+        stdout: {
+          write(chunk: unknown) {
+            stdout += String(chunk);
+            return true;
+          },
+        },
+        exit(code = 0): never {
+          throw new ProcessExitSignal(code, stderr);
+        },
+      };
+      const mockConsole = {
+        log(...args: unknown[]) {
+          stdout += `${args.map(String).join(' ')}\n`;
+        },
+        error(...args: unknown[]) {
+          stderr += `${args.map(String).join(' ')}\n`;
+        },
+      };
+      const fn = new Function('process', 'console', script) as (
+        p: typeof mockProcess,
+        c: typeof mockConsole,
+      ) => void;
+      fn(mockProcess, mockConsole);
+      return stdout;
+    };
+
+    const expectInlineFails = (script: string, payload: string): void => {
+      expect(() => runInline(script, payload)).toThrow(/EXITED_1/);
+    };
+
+    const incompleteScript = extractInlineScript('INCOMPLETE_CNT', 'INCOMPLETE_JSON');
+    const countsScript = extractInlineScript('BASELINE_COUNTS_LINE', 'COUNTS_JSON');
+    const settingsScript = extractInlineScript('SETTINGS_JSON', 'RAW_SETTINGS_JSON');
+
+    // 1. Unsuccessful incomplete-run query response (success !== true, multi-batch)
+    for (const badPayload of [
+      JSON.stringify([{ success: false, results: [] }]),
+      JSON.stringify([{ results: [] }]),
+      JSON.stringify([{ success: true, results: [] }, { success: true, results: [] }]),
+      JSON.stringify([]),
+    ]) {
+      expect(() => parseJobAIncompleteRunsResponse(badPayload)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expectInlineFails(incompleteScript, badPayload);
+    }
+
+    // 2. Malformed incomplete-run JSON & malformed incomplete-run rows
+    expect(() => parseJobAIncompleteRunsResponse('{not-json')).toThrow(/MALFORMED_D1_JSON/);
+    expectInlineFails(incompleteScript, '{not-json');
+    for (const badRowPayload of [
+      JSON.stringify([{ success: true, results: [{ resource_id: 'r1', created_at: 100 }] }]),
+      JSON.stringify([{ success: true, results: [{ id: 'a1', resource_id: '', created_at: 100 }] }]),
+      JSON.stringify([{ success: true, results: [{ id: 'a1', resource_id: 'r1', created_at: '100' }] }]),
+      JSON.stringify([{ success: true, results: [{ id: 'a1', resource_id: 'r1', created_at: -1 }] }]),
+    ]) {
+      expect(() => parseJobAIncompleteRunsResponse(badRowPayload)).toThrow(/MALFORMED_INCOMPLETE_RUN_ROW/);
+      expectInlineFails(incompleteScript, badRowPayload);
+    }
+
+    // 3. Missing results array (on incomplete runs, counts, settings)
+    for (const missingResults of [
+      JSON.stringify([{ success: true }]),
+      JSON.stringify([{ success: true, results: null }]),
+      JSON.stringify([{ success: true, results: {} }]),
+    ]) {
+      expect(() => parseJobAIncompleteRunsResponse(missingResults)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expect(() => parseJobASettingsResponse(missingResults)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expect(() => parseJobATableCountsResponse(missingResults)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expectInlineFails(incompleteScript, missingResults);
+      expectInlineFails(settingsScript, missingResults);
+      expectInlineFails(countsScript, missingResults);
+    }
+
+    // Valid incomplete-run payloads (0 and 1 row)
+    expect(parseJobAIncompleteRunsResponse(JSON.stringify([{ success: true, results: [] }]))).toEqual([]);
+    expect(runInline(incompleteScript, JSON.stringify([{ success: true, results: [] }]))).toBe('0');
+    expect(
+      runInline(
+        incompleteScript,
+        JSON.stringify([{ success: true, results: [{ id: 'aud_1', resource_id: 'run_1', created_at: 1234 }] }]),
+      ),
+    ).toBe('1');
+
+    // 4. Unsuccessful settings response & malformed settings JSON
+    for (const badSettings of [
+      JSON.stringify([{ success: false, results: [] }]),
+      JSON.stringify([{ results: [{ key: 'k', value_json: '1' }] }]),
+      JSON.stringify([{ success: true, results: [] }, { success: true, results: [] }]),
+    ]) {
+      expect(() => parseJobASettingsResponse(badSettings)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expectInlineFails(settingsScript, badSettings);
+    }
+    expect(() => parseJobASettingsResponse('nope')).toThrow(/MALFORMED_D1_JSON/);
+    expectInlineFails(settingsScript, 'nope');
+
+    // 5. Malformed or duplicate settings rows
+    for (const badSettingsRow of [
+      JSON.stringify([{ success: true, results: [{ key: '', value_json: '1' }] }]),
+      JSON.stringify([{ success: true, results: [{ value_json: '1' }] }]),
+      JSON.stringify([{ success: true, results: [{ key: 'k1', value_json: 123 }] }]),
+      JSON.stringify([{ success: true, results: [{ key: 'k1', value_json: '{bad-json' }] }]),
+      JSON.stringify([{ success: true, results: [null] }]),
+    ]) {
+      expect(() => parseJobASettingsResponse(badSettingsRow)).toThrow(/MALFORMED_SETTINGS_/);
+      expectInlineFails(settingsScript, badSettingsRow);
+    }
+    const dupSettings = JSON.stringify([
+      {
+        success: true,
+        results: [
+          { key: 'plan.d1', value_json: '{"a":1}' },
+          { key: 'plan.d1', value_json: '{"a":2}' },
+        ],
+      },
+    ]);
+    expect(() => parseJobASettingsResponse(dupSettings)).toThrow(/DUPLICATE_SETTINGS_KEY/);
+    expectInlineFails(settingsScript, dupSettings);
+
+    const validSettings = [
+      { key: 'admin.default_rate_limit_per_min', value_json: '60' },
+      { key: 'plan.d1', value_json: '{"rows_written_per_day":100000}' },
+    ];
+    expect(parseJobASettingsResponse(JSON.stringify([{ success: true, results: validSettings }]))).toEqual(
+      validSettings,
+    );
+    expect(runInline(settingsScript, JSON.stringify([{ success: true, results: validSettings }]))).toBe(
+      JSON.stringify(validSettings),
+    );
+
+    // 6. Unsuccessful table-count response
+    for (const badCountsBatch of [
+      JSON.stringify([{ success: false, results: [] }]),
+      JSON.stringify([{ success: true, results: [] }]),
+      JSON.stringify([{ success: true, results: [{}, {}] }]),
+      JSON.stringify([{ results: [{}] }]),
+    ]) {
+      expect(() => parseJobATableCountsResponse(badCountsBatch)).toThrow(/UNCERTAIN_D1_RESPONSE/);
+      expectInlineFails(countsScript, badCountsBatch);
+    }
+    expect(() => parseJobATableCountsResponse('[invalid')).toThrow(/MALFORMED_D1_JSON/);
+    expectInlineFails(countsScript, '[invalid');
+
+    const baseValidCounts = Object.fromEntries(
+      EXPECTED_BASELINE_COUNT_FIELDS.map((f, idx) => [f, idx]),
+    ) as Record<string, unknown>;
+    expect(parseJobATableCountsResponse(JSON.stringify([{ success: true, results: [baseValidCounts] }]))).toEqual(
+      baseValidCounts,
+    );
+    expect(
+      runInline(countsScript, JSON.stringify([{ success: true, results: [baseValidCounts] }])).trim(),
+    ).toBe(JSON.stringify(baseValidCounts));
+
+    // 7. Missing count fields (check every required count field beyond credentials)
+    for (const field of ['providers', 'active_reservations', 'settings', 'd1_write_budget_daily']) {
+      const missingFieldRow = { ...baseValidCounts };
+      delete missingFieldRow[field];
+      const payload = JSON.stringify([{ success: true, results: [missingFieldRow] }]);
+      expect(() => parseJobATableCountsResponse(payload)).toThrow(/INVALID_TABLE_COUNT/);
+      expectInlineFails(countsScript, payload);
+    }
+
+    // 8. Non-integer or negative counts
+    for (const badCountVal of [-1, 1.5, '5', null, false]) {
+      const badRow = { ...baseValidCounts, providers: badCountVal };
+      const payload = JSON.stringify([{ success: true, results: [badRow] }]);
+      expect(() => parseJobATableCountsResponse(payload)).toThrow(/INVALID_TABLE_COUNT/);
+      expectInlineFails(countsScript, payload);
+    }
   });
 });
