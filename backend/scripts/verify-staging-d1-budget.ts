@@ -601,8 +601,15 @@ async function main() {
         group_id: grpId,
         upstream_model_id: 'probe-model-1',
         display_name: 'Probe Model 1',
+        cost_class: 'free',
+        capabilities: {
+          text_chat: true,
+          streaming: true,
+          params: { temperature: true },
+        },
       },
     });
+    assert(m1Res.status === 201, `Create m1 failed: ${m1Res.text}`);
     createdModelIds.push((m1Res.json!.data as { id: string }).id);
     const m2Res = await safeAdminReq('/admin/v1/models', {
       method: 'POST',
@@ -611,8 +618,15 @@ async function main() {
         group_id: grpId,
         upstream_model_id: 'probe-model-2',
         display_name: 'Probe Model 2',
+        cost_class: 'free',
+        capabilities: {
+          text_chat: true,
+          streaming: true,
+          params: { temperature: true },
+        },
       },
     });
+    assert(m2Res.status === 201, `Create m2 failed: ${m2Res.text}`);
     createdModelIds.push((m2Res.json!.data as { id: string }).id);
 
     const keyRes = await safeAdminReq('/admin/v1/keys', {
@@ -641,7 +655,8 @@ async function main() {
     });
     const gwReqId = gwRes.headers.get('x-request-id') ?? '';
     if (gwReqId) createdRequestIds.push(gwReqId);
-    assert(gwRes.status === 502, `Expected 502 across .invalid multi-attempt, got ${gwRes.status}`);
+    const gwText = await gwRes.text();
+    assert(gwRes.status === 502, `Expected 502 across .invalid multi-attempt, got ${gwRes.status}: ${gwText}`);
 
     const afterMultiDaily = await repo.getDailyStatus(todayUtc);
     const workerObsDelta = (afterMultiDaily?.observed_writes ?? 0) - baseObs;
@@ -1000,6 +1015,7 @@ async function main() {
     for (const id of createdGroupIds) await safeAdminReq(`/admin/v1/groups/${id}`, { method: 'DELETE' }).catch(() => {});
     for (const id of createdProviderIds) await safeAdminReq(`/admin/v1/providers/${id}`, { method: 'DELETE' }).catch(() => {});
     for (const id of createdKeyIds) await safeAdminReq(`/admin/v1/keys/${id}`, { method: 'DELETE' }).catch(() => {});
+    await remoteD1.prepare("DELETE FROM gateway_clients WHERE label LIKE 'stg_probe_%'").run().catch(() => {});
 
     for (const rid of createdReservationIds) {
       await remoteD1.prepare('DELETE FROM d1_write_reservations WHERE id = ?').bind(rid).run().catch(() => {});
