@@ -90,6 +90,9 @@ export class TrackedD1Database implements D1Database {
    */
   recordUncertainFailure(sqls: string[]): void {
     for (const sql of sqls) {
+      if (isReadOnlySql(sql)) {
+        continue;
+      }
       const est = estimatePhysicalWritesForStatement({
         sql,
         changes: 1,
@@ -136,9 +139,11 @@ export class TrackedD1Database implements D1Database {
       }
       return results;
     } catch (err) {
-      // Batch errors roll back cleanly in SQLite/D1 unless transport timed out ambiguously;
-      // record only a minimal 1-write uncertainty safety margin on error to avoid undercounting.
-      void err;
+      // SQLite/D1 atomically rolls back deterministic SQL/constraint/validation errors (0 persisted writes),
+      // whereas ambiguous transport/timeout/internal errors may have persisted before failing.
+      if (!isConfirmedBatchRollback(err)) {
+        this.recordUncertainFailure(sqls);
+      }
       throw err;
     }
   }
@@ -251,4 +256,58 @@ class TrackedD1PreparedStatement implements D1PreparedStatement {
     }
     return this.inner.raw<T>();
   }
+}
+
+const CONFIRMED_ROLLBACK_PATTERN = new RegExp(
+  [
+    '\\bD1_TYPE_ERROR\\b',
+    '\\bD1_EXEC_ERROR\\b',
+    '\\bERR_SQLITE_ERROR\\b',
+    '\\bSQLITE_ERROR\\b',
+    '\\bSQLITE_(?:CONSTRAINT(?:_[A-Z0-9_]+)?|ABORT(?:_[A-Z0-9_]+)?|READONLY(?:_[A-Z0-9_]+)?|AUTH(?:_[A-Z0-9_]+)?|RANGE|MISUSE|MISMATCH|FULL|TOOBIG|SCHEMA|NOLFS|FORMAT|NOTADB|CANTOPEN|PERM)\\b',
+    "Type\\s+'[^']+'\\s+not\\s+supported",
+    '\\b(?:UNIQUE|CHECK|FOREIGN\\s+KEY|NOT\\s+NULL|PRIMARY\\s+KEY)\\s+constraint\\s+failed\\b',
+    '\\bconstraint\\s+failed\\b',
+    '\\bPRIMARY\\s+KEY\\s+must\\s+be\\s+unique\\b',
+    '\\bsyntax\\s+error\\b',
+    '\\bincomplete\\s+input\\b',
+    '\\bno\\s+such\\s+(?:table|column|function|index|module)\\b',
+    '\\bhas\\s+no\\s+column\\s+named\\b',
+    '\\bambiguous\\s+column\\s+name\\b',
+    '\\bwrong\\s+number\\s+of\\s+arguments\\b',
+    '\\btoo\\s+many\\s+SQL\\s+variables\\b',
+    '\\bdatatype\\s+mismatch\\b',
+    '\\bcannot\\s+(?:start\\s+a\\s+transaction|commit|rollback|store)\\b',
+    '\\bdatabase\\s+or\\s+disk\\s+is\\s+full\\b',
+    '\\battempt\\s+to\\s+write\\s+a\\s+readonly\\s+database\\b',
+    '\\brolled\\s*back\\b',
+  ].join('|'),
+  'i',
+);
+
+function extractErrorDiagnostics(err: unknown): string {
+  const parts: string[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current !== null && current !== undefined; depth++) {
+    if (typeof current === 'object') {
+      if (seen.has(current)) break;
+      seen.add(current);
+      const record = current as { name?: unknown; code?: unknown; message?: unknown; cause?: unknown };
+      if (typeof record.name === 'string') parts.push(record.name);
+      if (typeof record.code === 'string') parts.push(record.code);
+      if (typeof record.message === 'string') parts.push(record.message);
+      current = record.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return parts.join(' ');
+}
+
+function isConfirmedBatchRollback(err: unknown): boolean {
+  const diagnostics = extractErrorDiagnostics(err);
+  if (!diagnostics) return false;
+  return CONFIRMED_ROLLBACK_PATTERN.test(diagnostics);
 }

@@ -1365,4 +1365,132 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
     expect(colVal).toBe('false');
     expect(await realTracked.prepare("SELECT value_json FROM settings WHERE key = 'missing_key'").first()).toBeNull();
   });
+
+  it('TrackedD1Database.batch() attributes conservative writes on ambiguous failures without counting confirmed rolled-back failures', async () => {
+    // 1. Ambiguous failures (network drop, timeout, fetch TypeError) invoke recordUncertainFailure(sqls)
+    // and skip read-only SELECT statements inside the batch.
+    const makeMockDb = (batchErr: unknown) => {
+      const dummyStmt = (): D1PreparedStatement =>
+        ({
+          bind: () => dummyStmt(),
+          first: async () => null,
+          all: async () => ({ success: true, results: [], meta: {} }),
+          run: async () => ({ success: true, results: [], meta: {} }),
+          raw: async () => [],
+        }) as unknown as D1PreparedStatement;
+      return {
+        prepare: () => dummyStmt(),
+        dump: async () => new ArrayBuffer(0),
+        exec: async () => ({ count: 0, duration: 0 }),
+        batch: async () => {
+          throw batchErr;
+        },
+      } as unknown as D1Database;
+    };
+
+    const ambiguousErrors: unknown[] = [
+      new Error('D1_ERROR: Network connection lost'),
+      new Error('Request timed out while waiting for D1'),
+      new TypeError('fetch failed'),
+    ];
+
+    for (const err of ambiguousErrors) {
+      const tracked = new TrackedD1Database(makeMockDb(err));
+      const before = tracked.getSnapshot();
+      await expect(
+        tracked.batch([
+          tracked.prepare('SELECT id FROM providers LIMIT 1'),
+          tracked.prepare("INSERT INTO usage_events (id) VALUES ('u1')"),
+          tracked.prepare("INSERT INTO usage_daily (date, provider_id, credential_id, updated_at) VALUES ('2026-12-11', 'p1', 'c1', 1)"),
+        ]),
+      ).rejects.toThrow();
+      const after = tracked.diffSince(before);
+      expect(after.d1ApiCalls).toBe(1);
+      expect(after.sqlStatements).toBe(0);
+      expect(after.reportedMetaRowsWritten).toBe(0);
+      expect(after.sqliteChanges).toBe(0);
+      // SELECT adds 0; usage_events(7) + usage_daily(3) = 10 physical writes
+      expect(after.estimatedPhysicalWrites).toBe(10);
+      expect(after.effectivePhysicalWrites).toBe(10);
+    }
+
+    // 2. Confirmed rolled-back / pre-execution errors (constraints, SQLite errors, D1_TYPE_ERROR, cause chain) add 0 writes
+    const confirmedRollbackErrors: unknown[] = [
+      new Error('D1_ERROR: UNIQUE constraint failed: providers.name'),
+      Object.assign(new Error('D1_ERROR'), { cause: new Error('SQLITE_CONSTRAINT_CHECK: CHECK constraint failed') }),
+      new Error("D1_TYPE_ERROR: Type 'undefined' not supported for value 'undefined'"),
+      new Error('SQLITE_ERROR: no such table: non_existent_table'),
+    ];
+
+    for (const err of confirmedRollbackErrors) {
+      const tracked = new TrackedD1Database(makeMockDb(err));
+      const before = tracked.getSnapshot();
+      await expect(
+        tracked.batch([
+          tracked.prepare("INSERT INTO usage_events (id) VALUES ('u1')"),
+          tracked.prepare("INSERT INTO usage_daily (date, provider_id, credential_id, updated_at) VALUES ('2026-12-11', 'p1', 'c1', 1)"),
+        ]),
+      ).rejects.toThrow();
+      const after = tracked.diffSince(before);
+      expect(after.d1ApiCalls).toBe(1);
+      expect(after.estimatedPhysicalWrites).toBe(0);
+      expect(after.reportedMetaRowsWritten).toBe(0);
+      expect(after.effectivePhysicalWrites).toBe(0);
+    }
+
+    // 3. Real transactional SQLite rollback leaves 0 writes attributed in TrackedD1Database AND 0 rows persisted,
+    // and valid retry does NOT double-count the rolled-back attempt.
+    const { bundle } = await seedGuardedGateway({ dailyLimit: 50_000, numProviders: 1, maxTotalAttempts: 1 });
+    const realTracked = new TrackedD1Database(bundle.db);
+    const snapPreRollback = realTracked.getSnapshot();
+
+    await expect(
+      realTracked.batch([
+        realTracked.prepare(
+          "INSERT INTO alert_events (id, type, severity, title, detail, dedupe_key, created_at) VALUES ('alt_rb', 'provider_outage', 'warning', 't', 'd', 'k_rb', 1)",
+        ),
+        realTracked.prepare(
+          "INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at) VALUES ('2026-12-10', -1, 0, 0, 0, 1)",
+        ),
+      ]),
+    ).rejects.toThrow();
+
+    const snapAfterRollback = realTracked.diffSince(snapPreRollback);
+    expect(snapAfterRollback.d1ApiCalls).toBe(1);
+    expect(snapAfterRollback.estimatedPhysicalWrites).toBe(0);
+    expect(snapAfterRollback.reportedMetaRowsWritten).toBe(0);
+    const alertAfterRollback = await bundle.db
+      .prepare("SELECT id FROM alert_events WHERE id = 'alt_rb'")
+      .first<{ id: string }>();
+    expect(alertAfterRollback).toBeNull();
+
+    // 4. Reconcile integration: ambiguous batch failure (+10) does NOT double-count failureSafetyMargin (+6)
+    const { services, repos } = createContainer({ ...bundle.env, DB: realTracked });
+    const today = '2099-12-13';
+    const rsvHandle = await services.writeBudget.beginGatewayReservation({
+      requestId: 'req_ambig_batch',
+      isStreaming: false,
+      maxAttempts: 1,
+      overallTimeoutMs: 5_000,
+      streamMaxDurationMs: 10_000,
+      trackedDb: realTracked,
+      now: Date.parse('2099-12-13T12:00:00.000Z'),
+    });
+    expect(rsvHandle.enabled).toBe(true);
+
+    // Simulate ambiguous batch failure between baselineSnapshot and reconcile()
+    realTracked.recordUncertainFailure([
+      'SELECT 1',
+      "INSERT INTO usage_events (id) VALUES ('u_ambig')",
+      "INSERT INTO usage_daily (date, provider_id, credential_id, updated_at) VALUES ('2099-12-13', 'p1', 'c1', 1)",
+    ]);
+    await services.writeBudget.reconcile(rsvHandle, realTracked, {
+      hadUncertainFailure: true,
+      now: Date.parse('2099-12-13T12:00:01.000Z'),
+    });
+    const dailyAmbig = await repos.writeBudget.getDailyStatus(today);
+    // Reserve(min 5) + batch uncertain(10) + reconcile(3) = 18; MUST NOT add extra failureSafetyMargin(6) -> 24
+    expect(dailyAmbig?.reserved_writes).toBe(0);
+    expect(dailyAmbig?.estimated_writes).toBe(rsvHandle.reserveEstimatedWrites + 10 + 3);
+  });
 });
