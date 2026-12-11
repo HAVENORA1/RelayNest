@@ -1,0 +1,938 @@
+name: RelayNest Phase 1B Staging Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      approved_backend_sha:
+        description: 'Exact approved RelayNest main commit SHA to deploy/verify on staging'
+        required: true
+        type: string
+        default: '05890f7f34627d567445b689896aa5eb5e1e4243'
+      approved_harness_sha:
+        description: 'Pinned 40-char commit SHA on verify/phase-1b-staging-harness (required for full_staging_verify)'
+        required: false
+        type: string
+        default: ''
+      mode:
+        description: 'Execution mode: read_only_preflight or full_staging_verify'
+        required: true
+        type: choice
+        default: 'read_only_preflight'
+        options:
+          - read_only_preflight
+          - full_staging_verify
+      confirm_staging_deploy:
+        description: 'Type CONFIRM_STAGING_ONLY to authorize Jobs B-F (ignored in read_only_preflight)'
+        required: true
+        type: string
+        default: 'PREVIEW_ONLY'
+      mock_provider_base_url:
+        description: 'Owner-controlled HTTPS port-443 mock origin (required for full_staging_verify, e.g. https://mock.example.workers.dev)'
+        required: false
+        type: string
+        default: ''
+      enable_disposable_provider_keys:
+        description: 'Run live provider tests ONLY for STAGING_TEST_* keys configured in staging Environment'
+        required: false
+        type: boolean
+        default: false
+      enable_analytics_refresh_test:
+        description: 'Test live POST /admin/v1/hosting/refresh if CF_ANALYTICS_TOKEN is configured'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relaynest-phase1b-staging
+  cancel-in-progress: false
+
+env:
+  EXPECTED_BACKEND_SHA: '05890f7f34627d567445b689896aa5eb5e1e4243'
+  EXPECTED_HARNESS_BRANCH: 'verify/phase-1b-staging-harness'
+  EXPECTED_WORKER_NAME: 'relaynest-staging'
+  EXPECTED_D1_NAME: 'relaynest-db-staging'
+  EXPECTED_D1_UUID: 'fa9d6e73-3dd8-401d-84df-969e2a84912e'
+  EXPECTED_KV_ID: 'da6b62e6f1d946bd95a5526730ad1541'
+
+jobs:
+  job_a_read_only_preflight:
+    name: Job A — Read-Only Cloudflare & Staging Preflight
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    outputs:
+      preflight_ok: ${{ steps.identity.outputs.preflight_ok }}
+      migrations_clean: ${{ steps.db_inspect.outputs.migrations_clean }}
+      harness_verified: ${{ steps.harness_verify.outputs.harness_verified }}
+      existing_credentials_count: ${{ steps.db_inspect.outputs.existing_credentials_count }}
+      encryption_key_present: ${{ steps.identity.outputs.encryption_key_present }}
+      baseline_counts_json: ${{ steps.db_inspect.outputs.baseline_counts_json }}
+      baseline_settings_json: ${{ steps.db_inspect.outputs.baseline_settings_json }}
+
+    steps:
+      - name: Validate pinned SHA inputs fail-closed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.approved_backend_sha }}" != "${EXPECTED_BACKEND_SHA}" ]; then
+            echo "ERROR: approved_backend_sha (${{ inputs.approved_backend_sha }}) != EXPECTED_BACKEND_SHA (${EXPECTED_BACKEND_SHA})"
+            exit 1
+          fi
+          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
+          if [ "${{ inputs.mode }}" = "full_staging_verify" ]; then
+            if ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "ERROR: approved_harness_sha must be a pinned 40-char lowercase hex commit SHA for full_staging_verify."
+              exit 1
+            fi
+          elif [ -n "$HARNESS_SHA" ] && ! [[ "$HARNESS_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "ERROR: approved_harness_sha when provided must be a valid 40-char lowercase hex commit SHA."
+            exit 1
+          fi
+
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Checkout verification harness branch commit (when specified)
+        if: inputs.approved_harness_sha != ''
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_harness_sha }}
+          path: harness
+          fetch-depth: 0
+
+      - name: Verify harness commit membership and strict path scope
+        id: harness_verify
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
+          if [ -z "$HARNESS_SHA" ]; then
+            echo "harness_verified=false" >> "$GITHUB_OUTPUT"
+            echo "No approved_harness_sha supplied (read_only_preflight only)."
+            exit 0
+          fi
+
+          ACTUAL_HARNESS=$(git -C harness rev-parse HEAD)
+          if [ "$ACTUAL_HARNESS" != "$HARNESS_SHA" ]; then
+            echo "ERROR: harness HEAD ($ACTUAL_HARNESS) != requested approved_harness_sha ($HARNESS_SHA)"
+            exit 1
+          fi
+
+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
+          if ! git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"; then
+            echo "ERROR: $HARNESS_SHA is not contained in origin/${EXPECTED_HARNESS_BRANCH}."
+            exit 1
+          fi
+
+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          echo "=== HARNESS CHANGED FILES (${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}) ==="
+          echo "$CHANGED_FILES"
+          node -e '
+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p.startsWith("backend/scripts/phase1b-staging/") ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
+            const violations = files.filter((f) => !allowed(f));
+            if (files.length === 0 || violations.length > 0) {
+              console.error("Disallowed or empty harness diff:", violations);
+              process.exit(1);
+            }
+          ' "$CHANGED_FILES"
+          echo "harness_verified=true" >> "$GITHUB_OUTPUT"
+
+      - name: Verify runtime commit & staging config in wrangler.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          ACTUAL_SHA=$(git rev-parse HEAD)
+          echo "RUNTIME_CHECKOUT_SHA=$ACTUAL_SHA"
+          test "$ACTUAL_SHA" = "${EXPECTED_BACKEND_SHA}"
+          test ! -f migrations/0005_accounts.sql
+          grep -q "name = \"${EXPECTED_WORKER_NAME}\"" wrangler.toml
+          grep -q "database_name = \"${EXPECTED_D1_NAME}\"" wrangler.toml
+          grep -q "database_id = \"${EXPECTED_D1_UUID}\"" wrangler.toml
+          grep -q "id = \"${EXPECTED_KV_ID}\"" wrangler.toml
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Verify Cloudflare account, Worker, D1 UUID, KV ID, secret NAMES & deployments (fail-closed)
+        id: identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${CLOUDFLARE_API_TOKEN:-}"
+          test -n "${CLOUDFLARE_ACCOUNT_ID:-}"
+
+          # 1. Verify Cloudflare Account identity (fail-closed)
+          ACC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}")
+          node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (!res.success || !res.result?.id || res.result.id !== process.env.CLOUDFLARE_ACCOUNT_ID) {
+              console.error("Cloudflare account verification failed.");
+              process.exit(1);
+            }
+            console.log("CF_ACCOUNT_NAME:", res.result.name);
+          ' "$ACC_JSON"
+
+          # 2. Verify staging D1 database name & UUID (fail-closed)
+          D1_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
+          node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
+              console.error("Staging D1 identity mismatch.");
+              process.exit(1);
+            }
+            console.log("STAGING_D1_VERIFIED:", res.result.name, res.result.uuid, res.result.version);
+          ' "$D1_JSON"
+
+          # 3. Verify staging KV namespace UUID across paginated results (fail-closed)
+          KV_MATCHED="false"
+          PAGE=1
+          while true; do
+            KV_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/storage/kv/namespaces?per_page=100&page=${PAGE}")
+            KV_STATUS=$(node -e '
+              const res = JSON.parse(process.argv[1]);
+              if (!res.success || !Array.isArray(res.result)) process.exit(2);
+              const ns = res.result.find((n) => n.id === process.env.EXPECTED_KV_ID);
+              if (ns) {
+                console.log("FOUND:" + ns.id + ":" + ns.title);
+                process.exit(0);
+              }
+              const totalPages = Number(res.result_info?.total_pages ?? 1);
+              console.log(Number(process.argv[2]) < totalPages ? "NEXT" : "END");
+            ' "$KV_JSON" "$PAGE")
+            if [[ "$KV_STATUS" == FOUND:* ]]; then
+              echo "STAGING_KV_VERIFIED: ${KV_STATUS#FOUND:}"
+              KV_MATCHED="true"
+              break
+            elif [ "$KV_STATUS" = "END" ]; then
+              break
+            fi
+            PAGE=$((PAGE + 1))
+          done
+          test "$KV_MATCHED" = "true"
+
+          # 4. Inspect staging Worker deployments (strictly fail-closed, NO || true)
+          echo "=== WRANGLER DEPLOYMENTS LIST (--env staging) ==="
+          pnpm exec wrangler deployments list --env staging
+
+          # 5. Inspect Worker secret NAMES only (strictly fail-closed, NO empty JSON fallback)
+          echo "=== STAGING SECRET NAMES ONLY ==="
+          SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
+          ENC_PRESENT=$(node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (!res.success || !Array.isArray(res.result)) {
+              console.error("Failed to inspect Worker secret names.");
+              process.exit(1);
+            }
+            const names = res.result.map((s) => `${s.name}:${s.type}`);
+            console.error("STAGING_SECRET_NAMES:", JSON.stringify(names));
+            const hasEnc = res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY");
+            process.stdout.write(hasEnc ? "true" : "false");
+          ' "$SEC_JSON")
+          echo "encryption_key_present=$ENC_PRESENT" >> "$GITHUB_OUTPUT"
+          echo "preflight_ok=true" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect D1 migrations & snapshot table counts (fail-closed on pending/uncertain migrations)
+        id: db_inspect
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== D1 MIGRATIONS LIST ==="
+          MIG_OUT=$(pnpm exec wrangler d1 migrations list "${EXPECTED_D1_NAME}" --remote --env staging)
+          echo "$MIG_OUT"
+          if echo "$MIG_OUT" | grep -qi "Migrations to be applied"; then
+            echo "ERROR: Pending migrations detected on staging D1; refusing to proceed."
+            exit 1
+          fi
+          if ! echo "$MIG_OUT" | grep -qi "No migrations to be applied"; then
+            echo "ERROR: Uncertain migration state from wrangler d1 migrations list; refusing to proceed."
+            exit 1
+          fi
+
+          APPLIED_MIG_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT name FROM d1_migrations ORDER BY id ASC;")
+          node -e '
+            const data = JSON.parse(process.argv[1]);
+            const rows = (data?.[0]?.results || []).map((r) => r.name);
+            const expected = [
+              "0001_init.sql",
+              "0002_seed_defaults.sql",
+              "0003_circuit_window.sql",
+              "0004_d1_write_budget.sql",
+            ];
+            if (rows.length !== expected.length || expected.some((name, i) => rows[i] !== name)) {
+              console.error("Unexpected applied D1 migrations:", rows);
+              process.exit(1);
+            }
+            console.log("VERIFIED_APPLIED_MIGRATIONS:", JSON.stringify(rows));
+          ' "$APPLIED_MIG_JSON"
+          echo "migrations_clean=true" >> "$GITHUB_OUTPUT"
+
+          echo "=== TABLE COUNTS SNAPSHOT (READ-ONLY) ==="
+          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT
+              (SELECT COUNT(*) FROM providers) AS providers,
+              (SELECT COUNT(*) FROM credentials) AS credentials,
+              (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups,
+              (SELECT COUNT(*) FROM models) AS models,
+              (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients,
+              (SELECT COUNT(*) FROM gateway_requests) AS gateway_requests,
+              (SELECT COUNT(*) FROM usage_events) AS usage_events,
+              (SELECT COUNT(*) FROM usage_daily) AS usage_daily,
+              (SELECT COUNT(*) FROM audit_events) AS audit_events,
+              (SELECT COUNT(*) FROM alert_events) AS alert_events,
+              (SELECT COUNT(*) FROM hosting_metrics) AS hosting_metrics,
+              (SELECT COUNT(*) FROM d1_write_budget_daily) AS d1_write_budget_daily,
+              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations,
+              (SELECT COUNT(*) FROM settings) AS settings;")
+          echo "$COUNTS_JSON"
+          BASELINE_COUNTS_LINE=$(node -e '
+            const data = JSON.parse(process.argv[1]);
+            const row = data?.[0]?.results?.[0];
+            if (!row || typeof row.credentials !== "number" || !Number.isInteger(row.credentials)) {
+              console.error("Failed to read integer counts row from D1.");
+              process.exit(1);
+            }
+            console.log(JSON.stringify(row));
+          ' "$COUNTS_JSON")
+          CREDS_COUNT=$(node -e 'process.stdout.write(String(JSON.parse(process.argv[1]).credentials));' "$BASELINE_COUNTS_LINE")
+          echo "existing_credentials_count=$CREDS_COUNT" >> "$GITHUB_OUTPUT"
+          {
+            echo "baseline_counts_json<<EOF_COUNTS"
+            echo "$BASELINE_COUNTS_LINE"
+            echo "EOF_COUNTS"
+          } >> "$GITHUB_OUTPUT"
+
+          SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
+              const fs = require("fs");
+              const data = JSON.parse(fs.readFileSync(0, "utf8"));
+              const rows = data?.[0]?.results || [];
+              process.stdout.write(JSON.stringify(rows));
+            ')
+          {
+            echo "baseline_settings_json<<EOF_SETTINGS"
+            echo "$SETTINGS_JSON"
+            echo "EOF_SETTINGS"
+          } >> "$GITHUB_OUTPUT"
+
+  job_b_deploy_staging:
+    name: Job B — Isolated Staging Deploy (--env staging ONLY)
+    needs: [job_a_read_only_preflight]
+    if: >-
+      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
+      needs.job_a_read_only_preflight.outputs.migrations_clean == 'true' &&
+      needs.job_a_read_only_preflight.outputs.harness_verified == 'true' &&
+      inputs.mode == 'full_staging_verify' &&
+      inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
+      inputs.approved_backend_sha == '05890f7f34627d567445b689896aa5eb5e1e4243'
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.STAGING_CREDENTIAL_ENCRYPTION_KEY }}
+      EXISTING_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
+      ENCRYPTION_KEY_PRESENT: ${{ needs.job_a_read_only_preflight.outputs.encryption_key_present }}
+    outputs:
+      staging_url: ${{ steps.deploy.outputs.staging_url }}
+
+    steps:
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Verify runtime commit, mock URL & encryption key lifecycle safety
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
+          test ! -f migrations/0005_accounts.sql
+          if [ -z "${{ inputs.mock_provider_base_url }}" ] || [[ "${{ inputs.mock_provider_base_url }}" != https://* ]]; then
+            echo "ERROR: mock_provider_base_url must be a valid https:// URL for full_staging_verify."
+            exit 1
+          fi
+          if [ "${EXISTING_CREDENTIALS_COUNT}" != "0" ]; then
+            echo "ERROR: Staging D1 has ${EXISTING_CREDENTIALS_COUNT} existing credential(s). Refusing to overwrite or risk mismatch with CREDENTIAL_ENCRYPTION_KEY until compatibility and data state are verified."
+            exit 1
+          fi
+          if [ -z "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
+            echo "ERROR: Missing STAGING_CREDENTIAL_ENCRYPTION_KEY secret in staging GitHub Environment."
+            exit 1
+          fi
+          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
+          node -e '
+            const raw = Buffer.from(process.env.STAGING_CREDENTIAL_ENCRYPTION_KEY || "", "base64");
+            if (raw.length !== 32) {
+              console.error("STAGING_CREDENTIAL_ENCRYPTION_KEY must decode to 32 bytes (AES-256).");
+              process.exit(1);
+            }
+          '
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Set single lifecycle encryption key once, deploy staging, smoke-check & invalidate smoke admin token
+        id: deploy
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
+
+          invalidate_job_b_admin() {
+            local lock_hash
+            lock_hash=$(openssl rand -hex 32)
+            echo "::add-mask::$lock_hash"
+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
+          }
+
+          # Set dedicated staging encryption key ONCE for the entire verification lifecycle (never rotated in C/D/E/F).
+          if [ "${ENCRYPTION_KEY_PRESENT}" = "true" ]; then
+            echo "Verified staging D1 has 0 credentials; aligning single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY."
+          else
+            echo "Initializing single lifecycle STAGING_CREDENTIAL_ENCRYPTION_KEY on staging Worker."
+          fi
+          printf '%s' "$STAGING_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
+
+          # Rotate ephemeral admin token for smoke verification ONLY; mark before secret put so always() cleanup runs on any failure/cancel.
+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
+          touch "${RUNNER_TEMP}/job_b_admin_active"
+          trap 'invalidate_job_b_admin' EXIT
+
+          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
+          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
+          echo "::add-mask::$EPHEM_ADMIN"
+          echo "::add-mask::$EPHEM_HASH"
+
+          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+          DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
+          echo "$DEPLOY_OUT"
+          STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
+          test -n "$STAGING_URL"
+          echo "staging_url=$STAGING_URL" >> "$GITHUB_OUTPUT"
+
+          for attempt in 1 2 3 4 5; do
+            CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${EPHEM_ADMIN}" "${STAGING_URL}/admin/v1/session" || echo "000")
+            echo "Session smoke attempt $attempt -> HTTP $CODE"
+            if [ "$CODE" = "200" ]; then
+              rm -f "${RUNNER_TEMP}/job_b_admin_active"
+              invalidate_job_b_admin
+              trap - EXIT
+              exit 0
+            fi
+            sleep 3
+          done
+          exit 1
+
+      - name: Ensure Job B ephemeral admin token is invalidated on failure or cancellation
+        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+          rm -f "${RUNNER_TEMP}/job_b_admin_active"
+
+  job_c_admin_api_tests:
+    name: Job C — Paced Phase 1B Admin API Verification
+    needs: [job_a_read_only_preflight, job_b_deploy_staging]
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
+      ENABLE_ANALYTICS_REFRESH_TEST: ${{ inputs.enable_analytics_refresh_test }}
+
+    steps:
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Checkout pinned verification harness commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_harness_sha }}
+          path: harness
+          fetch-depth: 0
+
+      - name: Verify runtime & harness commits fail-closed
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
+          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
+          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p.startsWith("backend/scripts/phase1b-staging/") ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
+            const violations = files.filter((f) => !allowed(f));
+            if (files.length === 0 || violations.length > 0) {
+              console.error("Disallowed or empty harness diff:", violations);
+              process.exit(1);
+            }
+          ' "$CHANGED_FILES"
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Compile verified harness TypeScript runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/harness"
+          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
+            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
+            --outDir "${RUNNER_TEMP}/harness" \
+            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
+            --module commonjs \
+            --moduleResolution node \
+            --target ES2022 \
+            --strict \
+            --noUncheckedIndexedAccess \
+            --esModuleInterop \
+            --skipLibCheck
+          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
+
+      - name: Execute Job C Admin API verification with independent admin token rotation (encryption key untouched)
+        shell: bash
+        run: |
+          set -euo pipefail
+          invalidate_admin_token() {
+            local lock_hash
+            lock_hash=$(openssl rand -hex 32)
+            echo "::add-mask::$lock_hash"
+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
+          }
+
+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
+          trap 'invalidate_admin_token' EXIT
+
+          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
+          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
+          echo "::add-mask::$EPHEM_ADMIN"
+          echo "::add-mask::$EPHEM_HASH"
+          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+          STAGING_HARNESS_JOB=c \
+          EPHEM_ADMIN="$EPHEM_ADMIN" \
+          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
+            node "${RUNNER_TEMP}/harness/cli.js"
+
+      - name: Invalidate Job C ephemeral admin token (always)
+        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+  job_d_provider_tests:
+    name: Job D — HTTPS-443 Mock & Disposable Provider Keys Verification
+    needs: [job_b_deploy_staging, job_c_admin_api_tests]
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
+      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
+      ENABLE_DISPOSABLE_KEYS: ${{ inputs.enable_disposable_provider_keys }}
+
+    steps:
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Checkout pinned verification harness commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_harness_sha }}
+          path: harness
+          fetch-depth: 0
+
+      - name: Verify runtime & harness commits fail-closed
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
+          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
+          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p.startsWith("backend/scripts/phase1b-staging/") ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
+            const violations = files.filter((f) => !allowed(f));
+            if (files.length === 0 || violations.length > 0) {
+              console.error("Disallowed or empty harness diff:", violations);
+              process.exit(1);
+            }
+          ' "$CHANGED_FILES"
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Compile verified harness TypeScript runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/harness"
+          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
+            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
+            --outDir "${RUNNER_TEMP}/harness" \
+            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
+            --module commonjs \
+            --moduleResolution node \
+            --target ES2022 \
+            --strict \
+            --noUncheckedIndexedAccess \
+            --esModuleInterop \
+            --skipLibCheck
+          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
+
+      - name: Execute Job D mock + disposable provider suite (encryption key untouched)
+        shell: bash
+        env:
+          DISPOSABLE_OPENROUTER_KEY: ${{ secrets.STAGING_TEST_OPENROUTER_KEY }}
+          DISPOSABLE_GROQ_KEY: ${{ secrets.STAGING_TEST_GROQ_KEY }}
+          DISPOSABLE_GEMINI_KEY: ${{ secrets.STAGING_TEST_GEMINI_KEY }}
+          DISPOSABLE_CEREBRAS_KEY: ${{ secrets.STAGING_TEST_CEREBRAS_KEY }}
+        run: |
+          set -euo pipefail
+          invalidate_admin_token() {
+            local lock_hash
+            lock_hash=$(openssl rand -hex 32)
+            echo "::add-mask::$lock_hash"
+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
+          }
+
+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
+          trap 'invalidate_admin_token' EXIT
+
+          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
+          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
+          echo "::add-mask::$EPHEM_ADMIN"
+          echo "::add-mask::$EPHEM_HASH"
+          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+          STAGING_HARNESS_JOB=d \
+          EPHEM_ADMIN="$EPHEM_ADMIN" \
+          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
+            node "${RUNNER_TEMP}/harness/cli.js"
+
+      - name: Invalidate Job D ephemeral admin token (always)
+        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+  job_e_d1_budget_tests:
+    name: Job E — Bounded D1 Write Budget Guard Verification
+    needs: [job_a_read_only_preflight, job_b_deploy_staging, job_d_provider_tests]
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      STAGING_URL: ${{ needs.job_b_deploy_staging.outputs.staging_url }}
+      MOCK_BASE_URL: ${{ inputs.mock_provider_base_url }}
+
+    steps:
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Checkout pinned verification harness commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_harness_sha }}
+          path: harness
+          fetch-depth: 0
+
+      - name: Verify runtime & harness commits fail-closed
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          HARNESS_SHA="${{ inputs.approved_harness_sha }}"
+          test "$(git -C backend-runtime rev-parse HEAD)" = "${EXPECTED_BACKEND_SHA}"
+          test "$(git -C harness rev-parse HEAD)" = "$HARNESS_SHA"
+          git -C harness fetch --no-tags origin "${EXPECTED_HARNESS_BRANCH}"
+          git -C harness fetch --no-tags origin "${EXPECTED_BACKEND_SHA}" || true
+          git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
+          CHANGED_FILES=$(git -C harness diff --name-only "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const files = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p.startsWith("backend/scripts/phase1b-staging/") ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md";
+            const violations = files.filter((f) => !allowed(f));
+            if (files.length === 0 || violations.length > 0) {
+              console.error("Disallowed or empty harness diff:", violations);
+              process.exit(1);
+            }
+          ' "$CHANGED_FILES"
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Compile verified harness TypeScript runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/harness"
+          "${GITHUB_WORKSPACE}/backend-runtime/backend/node_modules/.bin/tsc" \
+            "${GITHUB_WORKSPACE}"/harness/backend/scripts/phase1b-staging/*.ts \
+            --outDir "${RUNNER_TEMP}/harness" \
+            --rootDir "${GITHUB_WORKSPACE}/harness/backend/scripts/phase1b-staging" \
+            --module commonjs \
+            --moduleResolution node \
+            --target ES2022 \
+            --strict \
+            --noUncheckedIndexedAccess \
+            --esModuleInterop \
+            --skipLibCheck
+          printf '{"type":"commonjs"}\n' > "${RUNNER_TEMP}/harness/package.json"
+
+      - name: Execute Job E bounded D1 write budget tests (encryption key untouched)
+        shell: bash
+        run: |
+          set -euo pipefail
+          invalidate_admin_token() {
+            local lock_hash
+            lock_hash=$(openssl rand -hex 32)
+            echo "::add-mask::$lock_hash"
+            printf '%s' "$lock_hash" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging >/dev/null || true
+          }
+
+          echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
+          trap 'invalidate_admin_token' EXIT
+
+          EPHEM_ADMIN="rna_$(openssl rand -hex 24)"
+          EPHEM_HASH=$(printf '%s' "$EPHEM_ADMIN" | sha256sum | awk '{print $1}')
+          echo "::add-mask::$EPHEM_ADMIN"
+          echo "::add-mask::$EPHEM_HASH"
+          printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+          STAGING_HARNESS_JOB=e \
+          EPHEM_ADMIN="$EPHEM_ADMIN" \
+          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
+            node "${RUNNER_TEMP}/harness/cli.js"
+
+      - name: Invalidate Job E ephemeral admin token (always)
+        if: always() && env.ADMIN_HASH_TOUCHED == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+  job_f_post_run_lockdown:
+    name: Job F — Post-Run Admin Token Lockdown & D1 Parity Audit
+    needs:
+      - job_a_read_only_preflight
+      - job_b_deploy_staging
+      - job_c_admin_api_tests
+      - job_d_provider_tests
+      - job_e_d1_budget_tests
+    if: >-
+      always() &&
+      needs.job_a_read_only_preflight.outputs.preflight_ok == 'true' &&
+      inputs.mode == 'full_staging_verify' &&
+      inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
+      needs.job_b_deploy_staging.result != 'skipped'
+    runs-on: ubuntu-latest
+    environment: staging
+    defaults:
+      run:
+        working-directory: backend-runtime/backend
+    env:
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      BASELINE_COUNTS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_counts_json }}
+      BASELINE_SETTINGS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_settings_json }}
+
+    steps:
+      - name: Checkout immutable backend runtime baseline (05890f7f)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.approved_backend_sha }}
+          path: backend-runtime
+
+      - name: Setup Node.js and pnpm
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install exact pnpm (12.22.0) and runtime dependencies
+        run: |
+          npm install -g pnpm@12.22.0
+          pnpm install --frozen-lockfile
+
+      - name: Finalize ephemeral admin token invalidation & audit D1 baseline parity (CREDENTIAL_ENCRYPTION_KEY untouched)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only OWNER_ADMIN_TOKEN_HASH is scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
+
+          echo "=== POST-RUN D1 CLEANLINESS CHECK ==="
+          COUNTS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT
+              (SELECT COUNT(*) FROM providers) AS providers,
+              (SELECT COUNT(*) FROM credentials) AS credentials,
+              (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups,
+              (SELECT COUNT(*) FROM models) AS models,
+              (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients,
+              (SELECT COUNT(*) FROM gateway_requests) AS gateway_requests,
+              (SELECT COUNT(*) FROM usage_events) AS usage_events,
+              (SELECT COUNT(*) FROM usage_daily) AS usage_daily,
+              (SELECT COUNT(*) FROM audit_events) AS audit_events,
+              (SELECT COUNT(*) FROM alert_events) AS alert_events,
+              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations;")
+          echo "$COUNTS_JSON"
+
+          CURRENT_SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
+              const fs = require("fs");
+              const data = JSON.parse(fs.readFileSync(0, "utf8"));
+              const rows = data?.[0]?.results || [];
+              process.stdout.write(JSON.stringify(rows));
+            ')
+
+          node -e '
+            const baselineSettings = JSON.parse(process.env.BASELINE_SETTINGS_JSON || "[]");
+            const currentSettings = JSON.parse(process.argv[1] || "[]");
+            if (JSON.stringify(baselineSettings) !== JSON.stringify(currentSettings)) {
+              console.error("Staging settings drifted from Job A baseline!");
+              process.exit(1);
+            }
+            const baselineCounts = JSON.parse(process.env.BASELINE_COUNTS_JSON || "{}");
+            const counts = JSON.parse(process.argv[2] || "[]")?.[0]?.results?.[0];
+            if (!counts) {
+              console.error("Missing post-run D1 counts row.");
+              process.exit(1);
+            }
+            for (const col of [
+              "providers",
+              "credentials",
+              "fallback_groups",
+              "models",
+              "gateway_clients",
+              "gateway_requests",
+              "usage_events",
+              "usage_daily",
+              "audit_events",
+              "alert_events",
+              "active_reservations",
+            ]) {
+              if (Number(counts[col]) !== Number(baselineCounts[col])) {
+                console.error(`Table count parity mismatch for ${col}: baseline=${baselineCounts[col]} current=${counts[col]}`);
+                process.exit(1);
+              }
+            }
+            console.log("POST-RUN CLEANLINESS & SETTINGS PARITY PASSED.");
+          ' "$CURRENT_SETTINGS_JSON" "$COUNTS_JSON"
