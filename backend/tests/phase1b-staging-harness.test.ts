@@ -2,18 +2,29 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createApp } from '../src/index';
 import { InMemoryIpLimiter } from '../src/services/rate-limit.service';
 import {
+  assertHistoricalBudgetDate,
   assertSafeId,
   assertSafeUtcDate,
   CleanupTracker,
   deleteRowsByExactIds,
+  detectIncompleteRuns,
   EXPECTED_STAGING_D1_NAME,
   EXPECTED_STAGING_D1_UUID,
   PacedAdminClient,
+  recoverIncompleteRun,
   redactSecrets,
+  type RecoveryEvidenceBundle,
   verifyLiveStagingPreflightGate,
   type D1Executor,
   type HttpTransport,
 } from '../scripts/phase1b-staging/common';
+import {
+  auditWorkflowSecurityPolicy,
+  evaluateEncryptionKeyLifecycle,
+  invalidateAdminTokenFailClosed,
+  verifyHarnessCheckoutScope,
+  verifyWorkflowArtifactConsistency,
+} from '../scripts/phase1b-staging/safety';
 import { runJobCAdminTests } from '../scripts/phase1b-staging/job-c-admin';
 import { runJobDProviderTests } from '../scripts/phase1b-staging/job-d-provider';
 import { runJobED1BudgetTests } from '../scripts/phase1b-staging/job-e-d1-budget';
@@ -215,10 +226,10 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
     };
 
     const tracker = new CleanupTracker(client, failingD1);
-    expect(() => tracker.trackSyntheticBudgetDate(new Date().toISOString().slice(0, 10))).toThrow(
+    expect(() => assertHistoricalBudgetDate(new Date().toISOString().slice(0, 10))).toThrow(
       /strictly historical/i,
     );
-    expect(() => tracker.trackSyntheticBudgetDate('1999-12-10')).not.toThrow();
+    await tracker.snapshotSyntheticBudgetDate('1999-12-10');
 
     tracker.providerIds.add('prv_test_1');
     tracker.keyIds.add('key_test_1');
@@ -433,6 +444,13 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
     `);
     await expect(
       runJobED1BudgetTests(client, d1, { mockBaseUrl: 'https://mock.relaynest.test' }),
+    ).rejects.toThrow(/ABORT_NO_ISOLATION/i);
+
+    await expect(
+      runJobED1BudgetTests(client, d1, {
+        mockBaseUrl: 'https://mock.relaynest.test',
+        isolatedStagingConfirmed: true,
+      }),
     ).rejects.toThrow(/>= 50000/);
 
     // Part B: Safe baseline today budget (observed_writes = 17) is preserved & restored exactly
@@ -446,6 +464,7 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
 
     const res = await runJobED1BudgetTests(client, d1, {
       mockBaseUrl: 'https://mock.relaynest.test',
+      isolatedStagingConfirmed: true,
     });
 
     expect(res.passed).toEqual([
@@ -483,5 +502,331 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
       .prepare(`SELECT value_json FROM settings WHERE key = 'plan.d1';`)
       .get() as { value_json: string };
     expect((JSON.parse(planD1Setting.value_json) as { rows_written_per_day: number }).rows_written_per_day).toBe(100000);
+  });
+
+  it('blocks encryption key update when credentials appear between preflight and key gate', () => {
+    const validKey = btoa('0123456789abcdef0123456789abcdef');
+    expect(() =>
+      evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount: 0,
+        liveCredentialsCount: 1,
+        liveEncryptionKeyPresent: false,
+        existingKeyPolicy: 'preserve_existing_key',
+        writeFreezeConfirmed: true,
+        isolatedDatabaseConfirmed: true,
+        dedicatedKeyBase64: validKey,
+      }),
+    ).toThrow(/CREDENTIAL_RACE_DETECTED/);
+  });
+
+  it('protects existing encryption key and never overwrites blindly or when credentials exist', () => {
+    const validKey = btoa('0123456789abcdef0123456789abcdef');
+
+    expect(() =>
+      evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount: 0,
+        liveCredentialsCount: 0,
+        liveEncryptionKeyPresent: true,
+        existingKeyPolicy: 'halt_if_existing_key',
+        writeFreezeConfirmed: true,
+        isolatedDatabaseConfirmed: true,
+        dedicatedKeyBase64: validKey,
+      }),
+    ).toThrow(/EXISTING_KEY_REQUIRES_DECISION/);
+
+    expect(
+      evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount: 0,
+        liveCredentialsCount: 0,
+        liveEncryptionKeyPresent: true,
+        existingKeyPolicy: 'preserve_existing_key',
+        writeFreezeConfirmed: true,
+        isolatedDatabaseConfirmed: true,
+        dedicatedKeyBase64: validKey,
+      }),
+    ).toEqual({
+      action: 'KEEP_EXISTING_KEY',
+      reason: expect.stringMatching(/preserved untouched/i),
+    });
+
+    expect(() =>
+      evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount: 2,
+        liveCredentialsCount: 2,
+        liveEncryptionKeyPresent: true,
+        existingKeyPolicy: 'align_zero_creds_only',
+        writeFreezeConfirmed: true,
+        isolatedDatabaseConfirmed: true,
+        dedicatedKeyBase64: validKey,
+      }),
+    ).toThrow(/EXISTING_CREDENTIALS_PRESENT/);
+
+    expect(() =>
+      evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount: 0,
+        liveCredentialsCount: 0,
+        liveEncryptionKeyPresent: false,
+        existingKeyPolicy: 'halt_if_existing_key',
+        writeFreezeConfirmed: false,
+        isolatedDatabaseConfirmed: true,
+        dedicatedKeyBase64: validKey,
+      }),
+    ).toThrow(/STOP_NO_WRITE_FREEZE/);
+  });
+
+  it('fails explicitly on OWNER_ADMIN_TOKEN_HASH invalidation failure and exposes re-bootstrap guidance', async () => {
+    await expect(
+      invalidateAdminTokenFailClosed(async () => {
+        throw new Error('Cloudflare Worker secret put returned 500');
+      }),
+    ).rejects.toThrow(/ADMIN_TOKEN_INVALIDATION_FAILED.*wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging/s);
+
+    let capturedHash = '';
+    const ok = await invalidateAdminTokenFailClosed(async (hashHex) => {
+      capturedHash = hashHex;
+    });
+    expect(capturedHash).toMatch(/^[0-9a-f]{64}$/);
+    expect(ok).toEqual({
+      status: 'INVALIDATED',
+      randomizedHashApplied: true,
+      previousOwnerTokenDisabled: true,
+    });
+  });
+
+  it('verifies Job A read-only token scope vs environment-scoped write token in workflow YAML', async () => {
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
+    const workflowYaml = await fs.readFile(wfPath, 'utf8');
+
+    expect(() => auditWorkflowSecurityPolicy(workflowYaml)).not.toThrow();
+
+    const unsafeJobAYaml = workflowYaml.replace(
+      'secrets.CLOUDFLARE_READONLY_API_TOKEN',
+      'secrets.CLOUDFLARE_STAGING_WRITE_API_TOKEN',
+    );
+    expect(() => auditWorkflowSecurityPolicy(unsafeJobAYaml)).toThrow(/JOB_A_SECRET_SCOPE_VIOLATION/i);
+
+    const failOpenYaml = `${workflowYaml}\n          pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging || true\n`;
+    expect(() => auditWorkflowSecurityPolicy(failOpenYaml)).toThrow(/WORKFLOW_FAIL_OPEN_VIOLATION/i);
+  });
+
+  it('preserves and restores every field of a pre-existing synthetic 1999-12-10 budget row without blind deletion', async () => {
+    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1 = createSqliteD1Executor(bundle);
+    const client = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: createAppTransport(app, bundle),
+      minIntervalMs: 0,
+    });
+
+    bundle.db.db.exec(`
+      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
+      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
+      VALUES ('1999-12-10', 5, 42, 44, 75, 999123456);
+    `);
+    installStagingMockResponses(mockFetch);
+
+    await runJobED1BudgetTests(client, d1, {
+      mockBaseUrl: 'https://mock.relaynest.test',
+      isolatedStagingConfirmed: true,
+    });
+
+    const restored1999 = bundle.db.db
+      .prepare('SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = ?;')
+      .get('1999-12-10') as Record<string, unknown>;
+    expect(restored1999).toEqual({
+      utc_date: '1999-12-10',
+      reserved_writes: 5,
+      observed_writes: 42,
+      estimated_writes: 44,
+      highest_stage_alert: 75,
+      updated_at: 999123456,
+    });
+  });
+
+  it('refuses to overwrite concurrent legitimate today budget writes during cleanup', async () => {
+    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1 = createSqliteD1Executor(bundle);
+    const client = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: createAppTransport(app, bundle),
+      minIntervalMs: 0,
+    });
+    const todayUtc = new Date().toISOString().slice(0, 10);
+
+    bundle.db.db.exec(`
+      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
+      VALUES ('${todayUtc}', 0, 10, 10, 0, 1000);
+    `);
+
+    const tracker = new CleanupTracker(client, d1, { jobName: 'e' });
+    await tracker.snapshotTodayBudget(todayUtc);
+    tracker.setExpectedTodayObservedAtRestore(199);
+
+    // Simulate legitimate concurrent gateway request arriving outside tracked harness requests
+    bundle.db.db.exec(`
+      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
+      VALUES ('legit_client_concurrent', 'Legit', 'rn_leg', 'leg1', 'hash_leg_1', 1, 2000);
+      INSERT INTO gateway_requests (id, client_id, model_requested, model_resolved, status, http_status, attempts, error_code, duration_ms, created_at)
+      VALUES ('legit_req_concurrent', 'legit_client_concurrent', 'auto', 'auto', 'success', 200, 1, NULL, 25, 2000);
+      UPDATE d1_write_budget_daily SET observed_writes = 250, estimated_writes = 250 WHERE utc_date = '${todayUtc}';
+    `);
+
+    await expect(tracker.cleanupAll()).rejects.toThrow(/CONCURRENT_BUDGET_WRITES_DETECTED/);
+    const afterRow = bundle.db.db
+      .prepare(`SELECT observed_writes FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
+      .get() as { observed_writes: number };
+    expect(afterRow.observed_writes).toBe(250);
+  });
+
+  it('detects abrupt-cancellation incomplete runs, preserves evidence first, requires owner auth, and never deletes by probe prefix', async () => {
+    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1 = createSqliteD1Executor(bundle);
+    const client = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: createAppTransport(app, bundle),
+      minIntervalMs: 0,
+    });
+
+    // Seed an unrelated row carrying a probe-like _p1b_ prefix that MUST NOT be deleted during recovery
+    bundle.db.db.exec(`
+      INSERT INTO gateway_clients (id, label, key_prefix, key_last4, key_hash, enabled, created_at)
+      VALUES ('key_p1b_unrelated_keep', 'Unrelated Keep', 'rn_unr', 'keep', 'hash_unr_keep', 1, 1000);
+      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
+      VALUES ('1999-12-10', 1, 9, 9, 0, 555555);
+    `);
+
+    // Simulate a run that recorded its journal & created resources, then died on SIGKILL before cleanup
+    const crashedTracker = new CleanupTracker(client, d1, {
+      runId: 'p1b_run_sigkill_99',
+      jobName: 'e',
+    });
+    await crashedTracker.snapshotSyntheticBudgetDate('1999-12-10');
+    const provRes = await client.admin('POST', '/admin/v1/providers', {
+      name: 'CrashedProbeProvider',
+      base_url: 'https://api.example.com/v1',
+      adapter_type: 'openai_compatible',
+      auth_type: 'bearer',
+    });
+    const crashedProvId = String((provRes.json?.data as Record<string, unknown>).id);
+    crashedTracker.providerIds.add(crashedProvId);
+    bundle.db.db.exec(`
+      UPDATE d1_write_budget_daily SET reserved_writes = 99, observed_writes = 77 WHERE utc_date = '1999-12-10';
+    `);
+    await crashedTracker.flushJournal('staging.verify.in_progress');
+
+    // Preflight detects incomplete run and blocks new verification runs
+    const incomplete = await detectIncompleteRuns(d1);
+    expect(incomplete.map((r) => r.runId)).toEqual(['p1b_run_sigkill_99']);
+    await expect(verifyLiveStagingPreflightGate(client, d1)).rejects.toThrow(
+      /INCOMPLETE_STAGING_RUNS_DETECTED/,
+    );
+
+    // Recovery refuses without explicit owner authorization
+    await expect(
+      recoverIncompleteRun(client, d1, {
+        targetRunId: 'p1b_run_sigkill_99',
+        ownerAuthorized: false,
+        preserveEvidence: () => {},
+      }),
+    ).rejects.toThrow(/RECOVERY_UNAUTHORIZED/);
+
+    let capturedEvidence: RecoveryEvidenceBundle | null = null;
+    await recoverIncompleteRun(client, d1, {
+      targetRunId: 'p1b_run_sigkill_99',
+      ownerAuthorized: true,
+      preserveEvidence: (evidence) => {
+        capturedEvidence = evidence;
+        // Evidence MUST capture live rows BEFORE cleanup removes them
+        expect(evidence.liveRows.providers.some((p) => p.id === crashedProvId)).toBe(true);
+      },
+    });
+
+    expect(capturedEvidence).not.toBeNull();
+    expect(tableCount(bundle, 'providers')).toBe(0);
+    // Unrelated _p1b_-prefixed row MUST remain completely untouched
+    const keptRow = bundle.db.db
+      .prepare(`SELECT id FROM gateway_clients WHERE id = 'key_p1b_unrelated_keep';`)
+      .get();
+    expect(keptRow).toEqual({ id: 'key_p1b_unrelated_keep' });
+    // Pre-existing 1999-12-10 row restored identically
+    const restored1999 = bundle.db.db
+      .prepare(`SELECT reserved_writes, observed_writes, updated_at FROM d1_write_budget_daily WHERE utc_date = '1999-12-10';`)
+      .get();
+    expect(restored1999).toEqual({ reserved_writes: 1, observed_writes: 9, updated_at: 555555 });
+    expect(await detectIncompleteRuns(d1)).toEqual([]);
+  });
+
+  it('fails closed on harness fetch failure, untracked files, executable modes, and runtime diffs', () => {
+    const backendSha = '05890f7f34627d567445b689896aa5eb5e1e4243';
+    const harnessSha = 'a'.repeat(40);
+    const validBase = {
+      expectedBackendSha: backendSha,
+      expectedHarnessSha: harnessSha,
+      actualBackendSha: backendSha,
+      actualHarnessSha: harnessSha,
+      fetchBackendExitCode: 0,
+      fetchHarnessExitCode: 0,
+      isAncestorOfHarnessBranch: true,
+      isDescendantOfBackendMain: true,
+      untrackedFiles: [],
+      changedEntries: [
+        { status: 'A', mode: '100644', path: '.github/workflows/phase1b-staging-verify.yml' },
+      ],
+    };
+
+    expect(() => verifyHarnessCheckoutScope(validBase)).not.toThrow();
+    expect(() => verifyHarnessCheckoutScope({ ...validBase, fetchBackendExitCode: 128 })).toThrow(
+      /HARNESS_FETCH_FAILED/,
+    );
+    expect(() => verifyHarnessCheckoutScope({ ...validBase, fetchHarnessExitCode: 1 })).toThrow(
+      /HARNESS_FETCH_FAILED/,
+    );
+    expect(() =>
+      verifyHarnessCheckoutScope({ ...validBase, untrackedFiles: ['evil.sh'] }),
+    ).toThrow(/UNTRACKED_FILES_DETECTED/);
+    expect(() =>
+      verifyHarnessCheckoutScope({
+        ...validBase,
+        changedEntries: [{ status: 'A', mode: '100755', path: 'backend/scripts/phase1b-staging/cli.ts' }],
+      }),
+    ).toThrow(/DISALLOWED_FILE_MODE/);
+    expect(() =>
+      verifyHarnessCheckoutScope({
+        ...validBase,
+        changedEntries: [{ status: 'M', mode: '100644', path: 'backend/src/index.ts' }],
+      }),
+    ).toThrow(/FROZEN_SOURCE_VIOLATION/);
+  });
+
+  it('detects stale published workflow YAML relative to canonical workflow', async () => {
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
+    const canonical = await fs.readFile(wfPath, 'utf8');
+
+    const ok = await verifyWorkflowArtifactConsistency({
+      workflowText: canonical,
+      publishedWorkflowText: canonical,
+    });
+    expect(ok.sha256).toMatch(/^[0-9a-f]{64}$/);
+    expect(ok.bytes).toBeGreaterThan(10_000);
+
+    const staleDraft = canonical.split('\n').slice(0, 475).join('\n');
+    await expect(
+      verifyWorkflowArtifactConsistency({
+        workflowText: canonical,
+        publishedWorkflowText: staleDraft,
+        expectedSha256: ok.sha256,
+        expectedByteLength: ok.bytes,
+      }),
+    ).rejects.toThrow(/STALE_WORKFLOW_ARTIFACT/);
   });
 });

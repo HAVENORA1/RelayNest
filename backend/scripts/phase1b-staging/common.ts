@@ -349,6 +349,74 @@ export interface SnapshotBudgetRow {
   updated_at: number;
 }
 
+export interface SyntheticBudgetSnapshotEntry {
+  utcDate: string;
+  existedBefore: boolean;
+  row: SnapshotBudgetRow | null;
+}
+
+export interface StagingRunManifest {
+  version: 1;
+  runId: string;
+  jobName: string;
+  startedMs: number;
+  providerIds: string[];
+  credentialIds: string[];
+  groupIds: string[];
+  modelIds: string[];
+  keyIds: string[];
+  requestIds: string[];
+  usageEventIds: string[];
+  alertIds: string[];
+  auditIds: string[];
+  hostingMetricIds: string[];
+  reservationIds: string[];
+  usageDailyKeys: Array<{ date: string; providerId: string; credentialId: string }>;
+  syntheticBudgetSnapshots: SyntheticBudgetSnapshotEntry[];
+  todayBudgetDate: string | null;
+  todayBudgetSnapshot: SnapshotBudgetRow | null;
+  shouldRestoreTodayBudget: boolean;
+  baselineExternalRequestIds: string[];
+  baselineExternalReservationIds: string[];
+  expectedTodayObservedAtRestore: number | null;
+  settingsBaseline: Record<string, unknown> | null;
+  routingBaseline: SnapshotRoutingPolicy | null;
+}
+
+export interface IncompleteRunRecord {
+  auditId: string;
+  runId: string;
+  jobName: string;
+  createdAt: number;
+  manifest: StagingRunManifest;
+}
+
+export interface RecoveryEvidenceBundle {
+  runId: string;
+  auditId: string;
+  detectedAt: number;
+  manifest: StagingRunManifest;
+  liveRows: {
+    providers: Array<Record<string, unknown>>;
+    credentials: Array<Record<string, unknown>>;
+    fallbackGroups: Array<Record<string, unknown>>;
+    models: Array<Record<string, unknown>>;
+    gatewayClients: Array<Record<string, unknown>>;
+    gatewayRequests: Array<Record<string, unknown>>;
+    reservations: Array<Record<string, unknown>>;
+    budgetDaily: Array<Record<string, unknown>>;
+    settings: Array<Record<string, unknown>>;
+  };
+}
+
+export function assertHistoricalBudgetDate(utcDate: string): string {
+  const clean = assertSafeUtcDate(utcDate);
+  if (clean >= '2020-01-01') {
+    throw new Error(`Synthetic budget date must be strictly historical (< 2020-01-01), got "${clean}".`);
+  }
+  return clean;
+}
+
 export interface SnapshotRoutingPolicy {
   selection_strategy: string;
   free_only: boolean;
@@ -363,6 +431,8 @@ export interface SnapshotRoutingPolicy {
 }
 
 export class CleanupTracker {
+  readonly runId: string;
+  readonly jobName: string;
   readonly modelIds = new Set<string>();
   readonly credentialIds = new Set<string>();
   readonly groupIds = new Set<string>();
@@ -375,19 +445,27 @@ export class CleanupTracker {
   readonly hostingMetricIds = new Set<string>();
   readonly reservationIds = new Set<string>();
   readonly usageDailyKeys: Array<{ date: string; providerId: string; credentialId: string }> = [];
-  readonly syntheticBudgetDates = new Set<string>();
+  readonly syntheticBudgetSnapshots = new Map<string, SyntheticBudgetSnapshotEntry>();
 
   private settingsBaseline: Record<string, unknown> | null = null;
   private routingBaseline: SnapshotRoutingPolicy | null = null;
   private todayBudgetDate: string | null = null;
   private todayBudgetSnapshot: SnapshotBudgetRow | null = null;
   private shouldRestoreTodayBudget = false;
+  private readonly baselineExternalRequestIds = new Set<string>();
+  private readonly baselineExternalReservationIds = new Set<string>();
+  private expectedTodayObservedAtRestore: number | null = null;
+  private journalWritten = false;
   private testStartedMs = Date.now();
 
   constructor(
     private readonly client: PacedAdminClient,
     private readonly d1: D1Executor,
-  ) {}
+    options?: { runId?: string; jobName?: string },
+  ) {
+    this.runId = options?.runId ? assertSafeId(options.runId, 'runId') : newProbeId('p1brun');
+    this.jobName = options?.jobName ?? 'staging_verify';
+  }
 
   markStart(): void {
     this.testStartedMs = Date.now();
@@ -430,6 +508,64 @@ export class CleanupTracker {
           updated_at: Number(row.updated_at ?? 0),
         }
       : null;
+
+    const extReqs = await this.d1.query<{ id: string }>(`SELECT id FROM gateway_requests;`);
+    this.baselineExternalRequestIds.clear();
+    for (const r of extReqs) this.baselineExternalRequestIds.add(String(r.id));
+
+    const extRsvs = await this.d1.query<{ id: string }>(
+      `SELECT id FROM d1_write_reservations WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
+    );
+    this.baselineExternalReservationIds.clear();
+    for (const r of extRsvs) this.baselineExternalReservationIds.add(String(r.id));
+  }
+
+  setExpectedTodayObservedAtRestore(observedWrites: number): void {
+    this.expectedTodayObservedAtRestore = observedWrites;
+  }
+
+  async detectConcurrentTodayActivity(): Promise<{ concurrent: boolean; reason?: string }> {
+    if (!this.todayBudgetDate) return { concurrent: false };
+    await this.discoverGeneratedRecords();
+
+    const reqRows = await this.d1.query<{ id: string }>(`SELECT id FROM gateway_requests;`);
+    const unexpectedReqs = reqRows
+      .map((r) => String(r.id))
+      .filter((id) => !this.baselineExternalRequestIds.has(id) && !this.requestIds.has(id));
+    if (unexpectedReqs.length > 0) {
+      return {
+        concurrent: true,
+        reason: `Untracked concurrent gateway_requests row(s) detected: ${unexpectedReqs.join(', ')}`,
+      };
+    }
+
+    const rsvRows = await this.d1.query<{ id: string }>(
+      `SELECT id FROM d1_write_reservations WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
+    );
+    const unexpectedRsvs = rsvRows
+      .map((r) => String(r.id))
+      .filter((id) => !this.baselineExternalReservationIds.has(id) && !this.reservationIds.has(id));
+    if (unexpectedRsvs.length > 0) {
+      return {
+        concurrent: true,
+        reason: `Untracked concurrent d1_write_reservations row(s) on ${this.todayBudgetDate}: ${unexpectedRsvs.join(', ')}`,
+      };
+    }
+
+    if (this.expectedTodayObservedAtRestore !== null) {
+      const budgetRows = await this.d1.query<{ observed_writes: number }>(
+        `SELECT observed_writes FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(this.todayBudgetDate)};`,
+      );
+      const currentObserved = Number(budgetRows[0]?.observed_writes ?? -1);
+      if (currentObserved !== this.expectedTodayObservedAtRestore) {
+        return {
+          concurrent: true,
+          reason: `Today budget observed_writes drifted concurrently (${currentObserved} != expected ${this.expectedTodayObservedAtRestore}).`,
+        };
+      }
+    }
+
+    return { concurrent: false };
   }
 
   trackUsageDailyKey(date: string, providerId: string, credentialId: string): void {
@@ -440,12 +576,122 @@ export class CleanupTracker {
     });
   }
 
-  trackSyntheticBudgetDate(utcDate: string): void {
-    const clean = assertSafeUtcDate(utcDate);
-    if (clean >= '2020-01-01') {
-      throw new Error(`Synthetic budget date must be strictly historical (< 2020-01-01), got "${clean}".`);
+  async snapshotSyntheticBudgetDate(utcDate: string): Promise<SyntheticBudgetSnapshotEntry> {
+    const clean = assertHistoricalBudgetDate(utcDate);
+    const existing = this.syntheticBudgetSnapshots.get(clean);
+    if (existing) return existing;
+
+    const rows = await this.d1.query<Record<string, unknown>>(
+      `SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at
+       FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(clean)};`,
+    );
+    const row = rows[0];
+    const entry: SyntheticBudgetSnapshotEntry = {
+      utcDate: clean,
+      existedBefore: Boolean(row),
+      row: row
+        ? {
+            utc_date: String(row.utc_date),
+            reserved_writes: Number(row.reserved_writes ?? 0),
+            observed_writes: Number(row.observed_writes ?? 0),
+            estimated_writes: Number(row.estimated_writes ?? 0),
+            highest_stage_alert: Number(row.highest_stage_alert ?? 0),
+            updated_at: Number(row.updated_at ?? 0),
+          }
+        : null,
+    };
+    this.syntheticBudgetSnapshots.set(clean, entry);
+    return entry;
+  }
+
+  toManifest(): StagingRunManifest {
+    return {
+      version: 1,
+      runId: this.runId,
+      jobName: this.jobName,
+      startedMs: this.testStartedMs,
+      providerIds: Array.from(this.providerIds),
+      credentialIds: Array.from(this.credentialIds),
+      groupIds: Array.from(this.groupIds),
+      modelIds: Array.from(this.modelIds),
+      keyIds: Array.from(this.keyIds),
+      requestIds: Array.from(this.requestIds),
+      usageEventIds: Array.from(this.usageEventIds),
+      alertIds: Array.from(this.alertIds),
+      auditIds: Array.from(this.auditIds),
+      hostingMetricIds: Array.from(this.hostingMetricIds),
+      reservationIds: Array.from(this.reservationIds),
+      usageDailyKeys: structuredClone(this.usageDailyKeys),
+      syntheticBudgetSnapshots: Array.from(this.syntheticBudgetSnapshots.values()),
+      todayBudgetDate: this.todayBudgetDate,
+      todayBudgetSnapshot: structuredClone(this.todayBudgetSnapshot),
+      shouldRestoreTodayBudget: this.shouldRestoreTodayBudget,
+      baselineExternalRequestIds: Array.from(this.baselineExternalRequestIds),
+      baselineExternalReservationIds: Array.from(this.baselineExternalReservationIds),
+      expectedTodayObservedAtRestore: this.expectedTodayObservedAtRestore,
+      settingsBaseline: structuredClone(this.settingsBaseline),
+      routingBaseline: structuredClone(this.routingBaseline),
+    };
+  }
+
+  static fromManifest(
+    client: PacedAdminClient,
+    d1: D1Executor,
+    manifest: StagingRunManifest,
+  ): CleanupTracker {
+    const tracker = new CleanupTracker(client, d1, {
+      runId: manifest.runId,
+      jobName: manifest.jobName,
+    });
+    tracker.testStartedMs = manifest.startedMs;
+    for (const id of manifest.providerIds) tracker.providerIds.add(assertSafeId(id));
+    for (const id of manifest.credentialIds) tracker.credentialIds.add(assertSafeId(id));
+    for (const id of manifest.groupIds) tracker.groupIds.add(assertSafeId(id));
+    for (const id of manifest.modelIds) tracker.modelIds.add(assertSafeId(id));
+    for (const id of manifest.keyIds) tracker.keyIds.add(assertSafeId(id));
+    for (const id of manifest.requestIds) tracker.requestIds.add(assertSafeId(id));
+    for (const id of manifest.usageEventIds) tracker.usageEventIds.add(assertSafeId(id));
+    for (const id of manifest.alertIds) tracker.alertIds.add(assertSafeId(id));
+    for (const id of manifest.auditIds) tracker.auditIds.add(assertSafeId(id));
+    for (const id of manifest.hostingMetricIds) tracker.hostingMetricIds.add(assertSafeId(id));
+    for (const id of manifest.reservationIds) tracker.reservationIds.add(assertSafeId(id));
+    for (const k of manifest.usageDailyKeys) {
+      tracker.trackUsageDailyKey(k.date, k.providerId, k.credentialId);
     }
-    this.syntheticBudgetDates.add(clean);
+    for (const snap of manifest.syntheticBudgetSnapshots) {
+      assertHistoricalBudgetDate(snap.utcDate);
+      tracker.syntheticBudgetSnapshots.set(snap.utcDate, structuredClone(snap));
+    }
+    tracker.todayBudgetDate = manifest.todayBudgetDate;
+    tracker.todayBudgetSnapshot = structuredClone(manifest.todayBudgetSnapshot);
+    tracker.shouldRestoreTodayBudget = manifest.shouldRestoreTodayBudget;
+    for (const id of manifest.baselineExternalRequestIds) {
+      tracker.baselineExternalRequestIds.add(assertSafeId(id));
+    }
+    for (const id of manifest.baselineExternalReservationIds) {
+      tracker.baselineExternalReservationIds.add(assertSafeId(id));
+    }
+    tracker.expectedTodayObservedAtRestore = manifest.expectedTodayObservedAtRestore;
+    tracker.settingsBaseline = structuredClone(manifest.settingsBaseline);
+    tracker.routingBaseline = structuredClone(manifest.routingBaseline);
+    return tracker;
+  }
+
+  async flushJournal(
+    action: 'staging.verify.in_progress' | 'staging.verify.recovered' = 'staging.verify.in_progress',
+  ): Promise<void> {
+    const journalId = `aud_${this.runId}`;
+    const safeJson = this.client.redact(JSON.stringify(this.toManifest()));
+    const now = Date.now();
+    await this.d1.execute(`
+      INSERT INTO audit_events (id, actor, action, resource_type, resource_id, safe_metadata_json, created_at)
+      VALUES (${sqlLit(journalId)}, 'staging_harness', ${sqlLit(action)}, 'staging_verify_run', ${sqlLit(this.runId)}, ${sqlLit(safeJson)}, ${now})
+      ON CONFLICT(id) DO UPDATE SET
+        action = excluded.action,
+        safe_metadata_json = excluded.safe_metadata_json,
+        created_at = excluded.created_at;
+    `);
+    this.journalWritten = true;
   }
 
   async discoverGeneratedRecords(options?: {
@@ -587,9 +833,23 @@ export class CleanupTracker {
       }
     });
 
-    await runStep('delete_synthetic_budget_dates', async () => {
-      for (const d of this.syntheticBudgetDates) {
-        await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(d)};`);
+    await runStep('restore_synthetic_budget_dates', async () => {
+      for (const snap of this.syntheticBudgetSnapshots.values()) {
+        if (snap.existedBefore && snap.row) {
+          await this.d1.execute(
+            `UPDATE d1_write_budget_daily SET
+               reserved_writes = ${sqlLit(snap.row.reserved_writes)},
+               observed_writes = ${sqlLit(snap.row.observed_writes)},
+               estimated_writes = ${sqlLit(snap.row.estimated_writes)},
+               highest_stage_alert = ${sqlLit(snap.row.highest_stage_alert)},
+               updated_at = ${sqlLit(snap.row.updated_at)}
+             WHERE utc_date = ${sqlLit(snap.utcDate)};`,
+          );
+        } else {
+          await this.d1.execute(
+            `DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(snap.utcDate)};`,
+          );
+        }
       }
     });
 
@@ -597,6 +857,12 @@ export class CleanupTracker {
       const utcDate = this.todayBudgetDate;
       const snap = this.todayBudgetSnapshot;
       await runStep('restore_today_budget', async () => {
+        const conc = await this.detectConcurrentTodayActivity();
+        if (conc.concurrent) {
+          throw new Error(
+            `CONCURRENT_BUDGET_WRITES_DETECTED: Refusing to overwrite today's d1_write_budget_daily row for ${utcDate} or claim exact restoration (${conc.reason}).`,
+          );
+        }
         if (!snap) {
           await this.d1.execute(`DELETE FROM d1_write_budget_daily WHERE utc_date = ${sqlLit(utcDate)};`);
         } else {
@@ -647,7 +913,149 @@ export class CleanupTracker {
     if (errors.length > 0) {
       throw new Error(`Staging cleanup/restoration failed (${errors.length} error(s)):\n${errors.join('\n')}`);
     }
+
+    if (this.journalWritten) {
+      await deleteRowsByExactIds(this.d1, 'audit_events', 'id', [`aud_${this.runId}`]);
+      this.journalWritten = false;
+    }
   }
+}
+
+export async function detectIncompleteRuns(d1: D1Executor): Promise<IncompleteRunRecord[]> {
+  const rows = await d1.query<{
+    id: string;
+    resource_id: string | null;
+    safe_metadata_json: string;
+    created_at: number;
+  }>(
+    `SELECT id, resource_id, safe_metadata_json, created_at
+     FROM audit_events
+     WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress'
+     ORDER BY created_at DESC;`,
+  );
+
+  const out: IncompleteRunRecord[] = [];
+  for (const row of rows) {
+    let parsed: StagingRunManifest;
+    try {
+      parsed = JSON.parse(String(row.safe_metadata_json)) as StagingRunManifest;
+    } catch {
+      throw new Error(`Corrupt staging_verify_run journal JSON on audit_events id="${row.id}".`);
+    }
+    const runId = String(row.resource_id ?? parsed.runId ?? '');
+    if (!runId) {
+      throw new Error(`Missing runId in staging_verify_run row "${row.id}".`);
+    }
+    out.push({
+      auditId: String(row.id),
+      runId,
+      jobName: parsed.jobName || 'unknown',
+      createdAt: Number(row.created_at ?? 0),
+      manifest: parsed,
+    });
+  }
+  return out;
+}
+
+async function queryExactIds(
+  d1: D1Executor,
+  table: string,
+  col: string,
+  ids: Iterable<string>,
+): Promise<Array<Record<string, unknown>>> {
+  const clean = Array.from(new Set(ids)).map((id) => assertSafeId(id, `${table}.${col}`));
+  if (clean.length === 0) return [];
+  const inList = clean.map((id) => sqlLit(id)).join(',');
+  return d1.query<Record<string, unknown>>(`SELECT * FROM ${table} WHERE ${col} IN (${inList});`);
+}
+
+export async function recoverIncompleteRun(
+  client: PacedAdminClient,
+  d1: D1Executor,
+  options: {
+    targetRunId: string;
+    ownerAuthorized: boolean;
+    preserveEvidence: (evidence: RecoveryEvidenceBundle) => Promise<void> | void;
+  },
+): Promise<{ recoveredRunId: string; auditId: string }> {
+  if (options.ownerAuthorized !== true) {
+    throw new Error(
+      'RECOVERY_UNAUTHORIZED: Abrupt-cancellation recovery cleanup requires explicit owner authorization.',
+    );
+  }
+  const cleanRunId = assertSafeId(options.targetRunId, 'targetRunId');
+  const incomplete = await detectIncompleteRuns(d1);
+  const match = incomplete.find((r) => r.runId === cleanRunId);
+  if (!match) {
+    throw new Error(
+      `INCOMPLETE_RUN_NOT_FOUND: No in-progress staging_verify_run journal found for runId="${cleanRunId}". Refusing prefix-based guessing.`,
+    );
+  }
+
+  const m = match.manifest;
+  const tracker = CleanupTracker.fromManifest(client, d1, m);
+  // Discover FK children strictly linked to recorded parent IDs BEFORE taking evidence snapshot
+  await tracker.discoverGeneratedRecords();
+  const fullManifest = tracker.toManifest();
+
+  const budgetDates = Array.from(
+    new Set([
+      ...fullManifest.syntheticBudgetSnapshots.map((s) => s.utcDate),
+      ...(fullManifest.todayBudgetDate ? [fullManifest.todayBudgetDate] : []),
+    ]),
+  );
+
+  const evidence: RecoveryEvidenceBundle = {
+    runId: match.runId,
+    auditId: match.auditId,
+    detectedAt: Date.now(),
+    manifest: fullManifest,
+    liveRows: {
+      providers: await queryExactIds(d1, 'providers', 'id', fullManifest.providerIds),
+      credentials: await queryExactIds(d1, 'credentials', 'id', fullManifest.credentialIds),
+      fallbackGroups: await queryExactIds(d1, 'fallback_groups', 'id', fullManifest.groupIds),
+      models: await queryExactIds(d1, 'models', 'id', fullManifest.modelIds),
+      gatewayClients: await queryExactIds(d1, 'gateway_clients', 'id', fullManifest.keyIds),
+      gatewayRequests: await queryExactIds(d1, 'gateway_requests', 'id', fullManifest.requestIds),
+      reservations: await queryExactIds(d1, 'd1_write_reservations', 'id', fullManifest.reservationIds),
+      budgetDaily:
+        budgetDates.length > 0
+          ? await d1.query<Record<string, unknown>>(
+              `SELECT * FROM d1_write_budget_daily WHERE utc_date IN (${budgetDates.map((d) => sqlLit(d)).join(',')});`,
+            )
+          : [],
+      settings: await d1.query<Record<string, unknown>>('SELECT key, value_json, updated_at FROM settings ORDER BY key ASC;'),
+    },
+  };
+
+  // Preserve evidence strictly BEFORE modifying or deleting any database rows
+  await options.preserveEvidence(evidence);
+
+  await tracker.cleanupAll();
+  await d1.execute(`
+    UPDATE audit_events
+    SET action = 'staging.verify.recovered',
+        safe_metadata_json = ${sqlLit(
+          client.redact(
+            JSON.stringify({
+              recoveredRunId: match.runId,
+              recoveredAt: Date.now(),
+              recoveredCounts: {
+                providers: fullManifest.providerIds.length,
+                credentials: fullManifest.credentialIds.length,
+                groups: fullManifest.groupIds.length,
+                models: fullManifest.modelIds.length,
+                keys: fullManifest.keyIds.length,
+                requests: fullManifest.requestIds.length,
+                reservations: fullManifest.reservationIds.length,
+              },
+            }),
+          ),
+        )}
+    WHERE id = ${sqlLit(match.auditId)};
+  `);
+
+  return { recoveredRunId: match.runId, auditId: match.auditId };
 }
 
 export async function verifyLiveStagingPreflightGate(
@@ -655,6 +1063,12 @@ export async function verifyLiveStagingPreflightGate(
   d1: D1Executor,
 ): Promise<void> {
   await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
+  const incomplete = await detectIncompleteRuns(d1);
+  if (incomplete.length > 0) {
+    throw new Error(
+      `INCOMPLETE_STAGING_RUNS_DETECTED: Found ${incomplete.length} incomplete prior staging verification run(s) (${incomplete.map((r) => r.runId).join(', ')}). Preserve evidence and run owner-authorized recovery first.`,
+    );
+  }
   const diag = await client.admin('GET', '/admin/v1/diagnostics');
   assert(diag.status === 200, `GET /admin/v1/diagnostics expected 200, got ${diag.status}`);
   const data = diag.json?.data as Record<string, unknown> | undefined;

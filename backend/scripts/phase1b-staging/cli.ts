@@ -3,6 +3,7 @@ import {
   createWranglerD1Executor,
   getNodeProcess,
   PacedAdminClient,
+  recoverIncompleteRun,
   redactSecrets,
 } from './common.js';
 import { runJobCAdminTests } from './job-c-admin.js';
@@ -12,6 +13,10 @@ import {
   type DisposableProviderName,
 } from './job-d-provider.js';
 import { runJobED1BudgetTests } from './job-e-d1-budget.js';
+import {
+  evaluateEncryptionKeyLifecycle,
+  type ExistingEncryptionKeyPolicy,
+} from './safety.js';
 
 function requireEnv(name: string): string {
   const val = getNodeProcess().env[name]?.trim();
@@ -35,40 +40,71 @@ function readDisposableKeys(): Partial<Record<DisposableProviderName, Disposable
   return out;
 }
 
+async function writeEvidenceFile(pathStr: string, payload: unknown): Promise<void> {
+  const modName = 'node:fs/promises';
+  const fs = (await import(modName)) as {
+    writeFile(file: string, data: string, encoding: 'utf8'): Promise<void>;
+  };
+  await fs.writeFile(pathStr, JSON.stringify(payload, null, 2), 'utf8');
+}
+
 async function main(): Promise<void> {
   const proc = getNodeProcess();
   const job = requireEnv('STAGING_HARNESS_JOB');
-  const stagingUrl = requireEnv('STAGING_URL');
-  const adminToken = requireEnv('EPHEM_ADMIN');
   const accountId = requireEnv('CLOUDFLARE_ACCOUNT_ID');
   const apiToken = requireEnv('CLOUDFLARE_API_TOKEN');
   const databaseName = proc.env.EXPECTED_D1_NAME?.trim() || 'relaynest-db-staging';
 
   const secretsToMask = [
-    adminToken,
+    proc.env.EPHEM_ADMIN ?? '',
     apiToken,
+    proc.env.STAGING_CREDENTIAL_ENCRYPTION_KEY ?? '',
     proc.env.DISPOSABLE_OPENROUTER_KEY ?? '',
     proc.env.DISPOSABLE_GROQ_KEY ?? '',
     proc.env.DISPOSABLE_GEMINI_KEY ?? '',
     proc.env.DISPOSABLE_CEREBRAS_KEY ?? '',
   ];
 
-  const client = new PacedAdminClient({
-    baseUrl: stagingUrl,
-    adminToken,
-    transport: createFetchHttpTransport(),
-    minIntervalMs: 2200,
-    knownSecrets: secretsToMask,
-  });
-
-  const d1 = createWranglerD1Executor({
-    databaseName,
-    accountId,
-    apiToken,
-    cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
-  });
-
   try {
+    if (job === 'key-gate') {
+      const preflightCredentialsCount = Number(requireEnv('PREFLIGHT_CREDENTIALS_COUNT'));
+      const liveCredentialsCount = Number(requireEnv('LIVE_CREDENTIALS_COUNT'));
+      const liveEncryptionKeyPresent = requireEnv('LIVE_ENCRYPTION_KEY_PRESENT') === 'true';
+      const existingKeyPolicy = requireEnv('EXISTING_KEY_POLICY') as ExistingEncryptionKeyPolicy;
+      const writeFreezeConfirmed = proc.env.CONFIRM_STAGING_WRITE_FREEZE === 'YES_STAGING_EXCLUSIVE_FREEZE';
+      const isolatedDatabaseConfirmed =
+        proc.env.ISOLATED_DATABASE_VERIFIED === 'true';
+      const decision = evaluateEncryptionKeyLifecycle({
+        preflightCredentialsCount,
+        liveCredentialsCount,
+        liveEncryptionKeyPresent,
+        existingKeyPolicy,
+        writeFreezeConfirmed,
+        isolatedDatabaseConfirmed,
+        dedicatedKeyBase64: proc.env.STAGING_CREDENTIAL_ENCRYPTION_KEY,
+      });
+      console.log(JSON.stringify(decision));
+      return;
+    }
+
+    const stagingUrl = requireEnv('STAGING_URL');
+    const adminToken = requireEnv('EPHEM_ADMIN');
+
+    const client = new PacedAdminClient({
+      baseUrl: stagingUrl,
+      adminToken,
+      transport: createFetchHttpTransport(),
+      minIntervalMs: 2200,
+      knownSecrets: secretsToMask,
+    });
+
+    const d1 = createWranglerD1Executor({
+      databaseName,
+      accountId,
+      apiToken,
+      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
+    });
+
     if (job === 'c') {
       const res = await runJobCAdminTests(client, d1, {
         enableAnalyticsRefreshTest: proc.env.ENABLE_ANALYTICS_REFRESH_TEST === 'true',
@@ -84,8 +120,25 @@ async function main(): Promise<void> {
       console.log(JSON.stringify({ job: 'd', status: 'PASS', ...res }));
     } else if (job === 'e') {
       const mockBaseUrl = requireEnv('MOCK_BASE_URL');
-      const res = await runJobED1BudgetTests(client, d1, { mockBaseUrl });
+      const isolatedStagingConfirmed = proc.env.ISOLATED_STAGING_CONFIRMED === 'true';
+      const res = await runJobED1BudgetTests(client, d1, {
+        mockBaseUrl,
+        isolatedStagingConfirmed,
+      });
       console.log(JSON.stringify({ job: 'e', status: 'PASS', ...res }));
+    } else if (job === 'recover') {
+      const targetRunId = requireEnv('RECOVERY_RUN_ID');
+      const ownerAuthorized =
+        proc.env.OWNER_AUTHORIZED_RECOVERY === 'CONFIRM_RECOVERY_CLEANUP_ONLY';
+      const evidencePath = requireEnv('RECOVERY_EVIDENCE_PATH');
+      const res = await recoverIncompleteRun(client, d1, {
+        targetRunId,
+        ownerAuthorized,
+        preserveEvidence: async (bundle) => {
+          await writeEvidenceFile(evidencePath, bundle);
+        },
+      });
+      console.log(JSON.stringify({ job: 'recover', status: 'PASS', ...res }));
     } else {
       throw new Error(`Unsupported STAGING_HARNESS_JOB: "${job}"`);
     }

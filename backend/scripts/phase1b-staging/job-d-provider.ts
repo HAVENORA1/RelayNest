@@ -43,7 +43,7 @@ export async function runJobDProviderTests(
   d1: D1Executor,
   options: JobDProviderOptions,
 ): Promise<JobDResult> {
-  const tracker = new CleanupTracker(client, d1);
+  const tracker = new CleanupTracker(client, d1, { jobName: 'd' });
   tracker.markStart();
   const mockPassed: string[] = [];
   const disposableProviders: Record<string, 'PASS' | 'SKIPPED'> = {
@@ -124,6 +124,7 @@ export async function runJobDProviderTests(
       const credId = String((cRes.json?.data as Record<string, unknown>).id);
       tracker.credentialIds.add(credId);
       assert(!JSON.stringify(cRes.json).includes(params.secret), 'Credential create leaked plaintext secret');
+      await tracker.flushJournal();
       return { provId, credId };
     };
 
@@ -278,6 +279,7 @@ export async function runJobDProviderTests(
     assert(kRes.status === 201, 'Create mock gateway key failed');
     const gwKey = kRes.json?.data as { id: string; key: string };
     tracker.keyIds.add(gwKey.id);
+    await tracker.flushJournal();
 
     // 2 gateway calls trigger P1 circuit opening (threshold=2) while succeeding via P2 fallback
     for (let i = 0; i < 2; i += 1) {

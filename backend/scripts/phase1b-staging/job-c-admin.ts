@@ -22,7 +22,7 @@ export async function runJobCAdminTests(
   d1: D1Executor,
   options: JobCAdminOptions = {},
 ): Promise<JobCResult> {
-  const tracker = new CleanupTracker(client, d1);
+  const tracker = new CleanupTracker(client, d1, { jobName: 'c' });
   tracker.markStart();
   const passed: string[] = [];
   let analyticsRefreshExecuted = false;
@@ -74,6 +74,7 @@ export async function runJobCAdminTests(
     // Track synthetic usage_daily keys strictly before inserting
     tracker.trackUsageDailyKey('1999-12-01', pOld, cOld);
     tracker.trackUsageDailyKey('1999-12-10', pNew, cNew);
+    await tracker.flushJournal();
 
     await d1.execute(`
       INSERT INTO usage_daily (
@@ -214,6 +215,7 @@ export async function runJobCAdminTests(
     assert(pResetRes.status === 201, 'Create reset test provider failed');
     const resetProvId = String((pResetRes.json?.data as Record<string, unknown>).id);
     tracker.providerIds.add(resetProvId);
+    await tracker.flushJournal();
 
     const failTs = Date.now() - 2000;
     await d1.execute(`
@@ -259,6 +261,7 @@ export async function runJobCAdminTests(
     assert(cGen.status === 201, 'Create generic_http credential failed');
     const genCredId = String((cGen.json?.data as Record<string, unknown>).id);
     tracker.credentialIds.add(genCredId);
+    await tracker.flushJournal();
 
     const pGenTest = await client.admin('POST', `/admin/v1/providers/${genProvId}/test`);
     const cGenTest = await client.admin('POST', `/admin/v1/credentials/${genCredId}/test`);

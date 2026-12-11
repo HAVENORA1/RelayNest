@@ -11,6 +11,7 @@ import {
 
 export interface JobED1BudgetOptions {
   mockBaseUrl: string;
+  isolatedStagingConfirmed?: boolean;
   allowInsecureLocalMockForUnitTest?: boolean;
 }
 
@@ -23,7 +24,12 @@ export async function runJobED1BudgetTests(
   d1: D1Executor,
   options: JobED1BudgetOptions,
 ): Promise<JobEResult> {
-  const tracker = new CleanupTracker(client, d1);
+  assert(
+    options.isolatedStagingConfirmed === true,
+    'ABORT_NO_ISOLATION: Job E mutates synthetic budget caps/today counters and MUST NOT execute unless isolated staging D1 / write-freeze is explicitly confirmed.',
+  );
+
+  const tracker = new CleanupTracker(client, d1, { jobName: 'e' });
   tracker.markStart();
   const passed: string[] = [];
 
@@ -52,7 +58,8 @@ export async function runJobED1BudgetTests(
     tracker.trackSettingsSnapshot(origSettings);
     tracker.trackRoutingSnapshot(routingRes.json?.data as never);
     await tracker.snapshotTodayBudget(todayUtc);
-    tracker.trackSyntheticBudgetDate(syntheticDate);
+    await tracker.snapshotSyntheticBudgetDate(syntheticDate);
+    await tracker.flushJournal();
 
     // Pre-check quota safety: never proceed if staging already has excessive same-day usage
     const todayRows = await d1.query<{ observed_writes: number }>(
@@ -141,6 +148,7 @@ export async function runJobED1BudgetTests(
     assert(kRes.status === 201, 'Create budget gateway key failed');
     const gwKey = kRes.json?.data as { id: string; key: string };
     tracker.keyIds.add(gwKey.id);
+    await tracker.flushJournal();
 
     // E1: Reservation & Reconciliation (single attempt)
     const r1 = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
@@ -241,13 +249,20 @@ export async function runJobED1BudgetTests(
 
     await d1.execute(`
       INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
-      VALUES (${sqlLit(syntheticDate)}, 102, 0, 0, 0, ${nowTs});
+      VALUES (${sqlLit(syntheticDate)}, 102, 0, 0, 0, ${nowTs})
+      ON CONFLICT(utc_date) DO UPDATE SET
+        reserved_writes = excluded.reserved_writes,
+        observed_writes = excluded.observed_writes,
+        estimated_writes = excluded.estimated_writes,
+        highest_stage_alert = excluded.highest_stage_alert,
+        updated_at = excluded.updated_at;
       INSERT INTO d1_write_reservations (id, request_id, utc_date, status, reserved_writes, heartbeats_writes, stage_alert_claimed, is_streaming, expires_at, created_at, updated_at)
       VALUES
       (${sqlLit(hbRsvId)}, 'req_hb_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 30_000}, ${nowTs}, ${nowTs}),
       (${sqlLit(expRsvId)}, 'req_exp_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 0, ${nowTs - 60_000}, ${nowTs - 120_000}, ${nowTs - 120_000}),
       (${sqlLit(actRsvId)}, 'req_act_syn', ${sqlLit(syntheticDate)}, 'active', 34, 0, 0, 1, ${nowTs + 300_000}, ${nowTs}, ${nowTs});
     `);
+    await tracker.flushJournal();
 
     const hbOut = await d1.query<{ heartbeats_writes: number; expires_at: number }>(`
       UPDATE d1_write_reservations
@@ -281,12 +296,20 @@ export async function runJobED1BudgetTests(
     assert(statusMap.get(actRsvId) === 'active', 'Active lease was improperly altered by recovery');
     passed.push('expired_reservation_recovery');
 
+    // Verify zero concurrent activity occurred before E5 modifies todayUtc budget row
+    const preE5Conc = await tracker.detectConcurrentTodayActivity();
+    assert(
+      !preE5Conc.concurrent,
+      `ABORT_CONCURRENT_WRITES: ${preE5Conc.reason ?? 'concurrent activity detected before E5'}`,
+    );
+
     // E5: Synthetic 99.5% Hard Stop (plan cap = 200 -> threshold = 199) -> 503 + ZERO writes
     await d1.execute(`
       INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
       VALUES (${sqlLit(todayUtc)}, 0, 199, 199, 95, ${nowTs})
       ON CONFLICT(utc_date) DO UPDATE SET observed_writes = 199, estimated_writes = 199, reserved_writes = 0, updated_at = ${nowTs};
     `);
+    tracker.setExpectedTodayObservedAtRestore(199);
 
     const countTable = async (sql: string) => {
       const r = await d1.query<{ cnt: number }>(sql);
