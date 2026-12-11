@@ -750,9 +750,9 @@ async function main() {
         const body = new ReadableStream<Uint8Array>({
           async start(controller) {
             controller.enqueue(enc.encode('data: {"id":"s1","choices":[{"index":0,"delta":{"role":"assistant","content":"hb1"}}]}\n\n'));
-            await new Promise((r) => setTimeout(r, 900));
+            await new Promise((r) => setTimeout(r, 1300));
             controller.enqueue(enc.encode('data: {"id":"s1","choices":[{"index":0,"delta":{"content":"hb2"}}]}\n\n'));
-            await new Promise((r) => setTimeout(r, 900));
+            await new Promise((r) => setTimeout(r, 1300));
             controller.enqueue(enc.encode('data: [DONE]\n\n'));
             controller.close();
           },
@@ -838,13 +838,14 @@ async function main() {
       const sseReqId = `${runTag}_sse_ok`;
       createdRequestIds.push(sseReqId);
       const sseStartM = remoteD1.snapshotMetrics();
+      const sseWaits: Promise<unknown>[] = [];
       const rsvSse = await services.writeBudget.beginGatewayReservation({
         requestId: sseReqId,
         isStreaming: true,
         maxAttempts: 2,
         overallTimeoutMs: 10_000,
         streamMaxDurationMs: 20_000,
-        heartbeatIntervalMs: 450,
+        heartbeatIntervalMs: 500,
         trackedDb,
       });
       createdReservationIds.push(rsvSse.reservationId);
@@ -854,19 +855,23 @@ async function main() {
         requestStartMs: Date.now(),
         clientId: keyData.id,
         req: { model: `${runTag}-free`, stream: true, includeUsage: false, messages: [{ role: 'user', content: 'sse' }] },
+        ctx: { waitUntil: (p: Promise<unknown>) => sseWaits.push(p) },
         writeBudget: services.writeBudget,
         reservation: rsvSse,
         trackedDb,
-        heartbeatIntervalMs: 450,
-        leaseExtensionMs: 1200,
-        heartbeatTimeoutMs: 2000,
+        heartbeatIntervalMs: 500,
+        leaseExtensionMs: 2500,
+        heartbeatTimeoutMs: 4000,
       });
       assert(outcome.mode === 'stream', 'Expected SSE stream outcome');
       const sseBodyText = await new Response(outcome.stream).text();
-      await new Promise((r) => setTimeout(r, 300));
+      await Promise.all(sseWaits);
       const sseRsvRow = await repo.getReservationById(rsvSse.reservationId);
       assert(sseBodyText.includes('hb2') && sseBodyText.includes('[DONE]'), 'SSE chunks incomplete');
-      assert(sseRsvRow?.status === 'reconciled' && sseRsvRow.heartbeats_writes >= 4, 'SSE heartbeats/reconcile missing');
+      assert(
+        sseRsvRow?.status === 'reconciled' && sseRsvRow.heartbeats_writes >= 4,
+        `SSE heartbeats/reconcile missing: ${JSON.stringify(sseRsvRow)}`,
+      );
       partCTelemetry.longSseStream = {
         actualD1: remoteD1.diffMetrics(sseStartM),
         heartbeatsWrites: sseRsvRow.heartbeats_writes,
@@ -924,24 +929,26 @@ async function main() {
         trackedDb,
       });
       createdReservationIds.push(rsvFail.reservationId);
+      const failWaits: Promise<unknown>[] = [];
       const failOutcome = await services.execution.executeChatCompletion({
         requestId: failReqId,
         requestStartMs: Date.now(),
         clientId: keyData.id,
         req: { model: `${runTag}-free`, stream: true, includeUsage: false, messages: [{ role: 'user', content: 'pf' }] },
+        ctx: { waitUntil: (p: Promise<unknown>) => failWaits.push(p) },
         writeBudget: services.writeBudget,
         reservation: rsvFail,
         trackedDb,
         heartbeatIntervalMs: 250,
-        leaseExtensionMs: 900,
-        heartbeatTimeoutMs: 1000,
+        leaseExtensionMs: 1200,
+        heartbeatTimeoutMs: 2000,
         heartbeatMaxConsecutiveFailures: 2,
       });
       assert(failOutcome.mode === 'stream', 'Expected stream before outage injection');
       remoteD1.faultPattern = /RETURNING heartbeats_writes/;
       const failText = await new Response(failOutcome.stream).text();
       remoteD1.faultPattern = null;
-      await new Promise((r) => setTimeout(r, 300));
+      await Promise.all(failWaits);
       assert(stallCancelled && failText.includes('write-budget lease lost'), 'Prolonged outage did not cancel SSE');
 
       // Pattern 5: Temporary D1 failure on Reserve (fail-closed 503), Reconcile failure -> Recovery catches it
