@@ -112,6 +112,7 @@ jobs:
     steps:
       - name: Validate pinned SHA inputs fail-closed
         shell: bash
+        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           if [ "${{ inputs.approved_backend_sha }}" != "${EXPECTED_BACKEND_SHA}" ]; then
