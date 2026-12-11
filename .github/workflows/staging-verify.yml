@@ -62,10 +62,10 @@ jobs:
           pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging --json \
             --command "SELECT (SELECT COUNT(*) FROM providers) AS providers, (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups, (SELECT COUNT(*) FROM models) AS models, (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients, (SELECT COUNT(*) FROM settings) AS settings;"
 
-      - name: Apply Migration 0004 to Staging D1 Only
+      - name: Verify / Apply Migration 0004 to Staging D1 Only
         run: |
           set -euo pipefail
-          yes | pnpm exec wrangler d1 migrations apply relaynest-db-staging --remote --env staging
+          pnpm exec wrangler d1 migrations apply relaynest-db-staging --remote --env staging
           pnpm exec wrangler d1 migrations list relaynest-db-staging --remote --env staging
 
       - name: Deploy Staging Worker Only (Ephemeral Masked Secrets)
