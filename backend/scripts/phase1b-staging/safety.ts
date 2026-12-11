@@ -583,10 +583,144 @@ export function parseJobASettingsResponse(rawJsonOrParsed: unknown): SettingSnap
   return out;
 }
 
+export function auditPreCheckoutWorkingDirectories(workflowYaml: string): void {
+  const lines = workflowYaml.split(/\r?\n/);
+  const jobIndices: { key: string; start: number }[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = /^  ([a-zA-Z0-9_-]+):\s*$/.exec(lines[i] ?? '');
+    if (match?.[1]) {
+      jobIndices.push({ key: match[1], start: i });
+    }
+  }
+
+  for (let j = 0; j < jobIndices.length; j += 1) {
+    const entry = jobIndices[j]!;
+    const end = j + 1 < jobIndices.length ? jobIndices[j + 1]!.start : lines.length;
+    const jobLines = lines.slice(entry.start, end);
+
+    const stepsIdx = jobLines.findIndex((l) => /^    steps:\s*$/.test(l));
+    if (stepsIdx < 0) continue;
+
+    let jobDefaultWorkingDir: string | null = null;
+    let inDefaults = false;
+    let inDefaultsRun = false;
+    for (let i = 1; i < stepsIdx; i += 1) {
+      const line = jobLines[i] ?? '';
+      if (/^\s*#/.test(line) || line.trim() === '') continue;
+      if (/^    defaults:\s*$/.test(line)) {
+        inDefaults = true;
+        inDefaultsRun = false;
+        continue;
+      }
+      if (/^    [a-zA-Z0-9_-]+:/.test(line)) {
+        inDefaults = false;
+        inDefaultsRun = false;
+        continue;
+      }
+      if (inDefaults && /^      run:\s*$/.test(line)) {
+        inDefaultsRun = true;
+        continue;
+      }
+      if (inDefaults && /^      [a-zA-Z0-9_-]+:/.test(line)) {
+        inDefaultsRun = false;
+        continue;
+      }
+      if (inDefaultsRun) {
+        const wdMatch = /^        working-directory:\s*(.+?)\s*$/.exec(line);
+        if (wdMatch?.[1]) {
+          jobDefaultWorkingDir = wdMatch[1].replace(/^['"]|['"]$/g, '');
+        }
+      }
+    }
+
+    const stepStarts: number[] = [];
+    for (let i = stepsIdx + 1; i < jobLines.length; i += 1) {
+      if (/^      -\s+/.test(jobLines[i] ?? '')) {
+        stepStarts.push(i);
+      }
+    }
+
+    const checkedOutRoots = new Set<string>();
+    for (let s = 0; s < stepStarts.length; s += 1) {
+      const sStart = stepStarts[s]!;
+      const sEnd = s + 1 < stepStarts.length ? stepStarts[s + 1]! : jobLines.length;
+      const stepLines = jobLines.slice(sStart, sEnd);
+
+      let stepName = `step_${s + 1}`;
+      let usesValue: string | null = null;
+      let checkoutPath: string | null = null;
+      let stepWorkingDir: string | null = null;
+      let hasRun = false;
+      let inRunBlock = false;
+      let inWithBlock = false;
+
+      for (let k = 0; k < stepLines.length; k += 1) {
+        const rawLine = stepLines[k] ?? '';
+        const normalized = k === 0 ? rawLine.replace(/^      -\s+/, '        ') : rawLine;
+        if (inRunBlock) {
+          if (/^        [a-zA-Z0-9_-]+:/.test(normalized)) {
+            inRunBlock = false;
+          } else {
+            continue;
+          }
+        }
+        if (normalized.trim() === '' || /^\s*#/.test(normalized)) continue;
+
+        const topMatch = /^        ([a-zA-Z0-9_-]+):\s*(.*)$/.exec(normalized);
+        if (topMatch) {
+          const [, prop, rest = ''] = topMatch;
+          inWithBlock = prop === 'with';
+          if (prop === 'name' && rest.trim()) {
+            stepName = rest.trim().replace(/^['"]|['"]$/g, '');
+          } else if (prop === 'uses' && rest.trim()) {
+            usesValue = rest.trim().replace(/^['"]|['"]$/g, '');
+          } else if (prop === 'working-directory' && rest.trim()) {
+            stepWorkingDir = rest.trim().replace(/^['"]|['"]$/g, '');
+          } else if (prop === 'run') {
+            hasRun = true;
+            if (rest.trim().startsWith('|') || rest.trim().startsWith('>')) {
+              inRunBlock = true;
+            }
+          }
+          continue;
+        }
+
+        if (inWithBlock) {
+          const pathMatch = /^          path:\s*(.+?)\s*$/.exec(normalized);
+          if (pathMatch?.[1]) {
+            checkoutPath = pathMatch[1].replace(/^['"]|['"]$/g, '');
+          }
+        }
+      }
+
+      if (usesValue && usesValue.startsWith('actions/checkout')) {
+        const root = checkoutPath ? (checkoutPath.split('/')[0] ?? '.') : '.';
+        checkedOutRoots.add(root);
+        continue;
+      }
+
+      if (hasRun) {
+        const effectiveWd = stepWorkingDir ?? jobDefaultWorkingDir ?? '';
+        if (effectiveWd && effectiveWd !== '${{ github.workspace }}') {
+          const root = effectiveWd.split('/')[0] ?? '';
+          if (!checkedOutRoots.has(root)) {
+            throw new Error(
+              `JOB_PRECHECKOUT_WORKDIR_VIOLATION: Step "${stepName}" in job "${entry.key}" runs before checkout of "${root}" with working-directory "${effectiveWd}".`,
+            );
+          }
+        }
+      }
+    }
+  }
+}
+
 export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
   if (/\|\|\s*true\b/.test(workflowYaml)) {
     throw new Error('WORKFLOW_FAIL_OPEN_VIOLATION: Found forbidden "|| true" fail-open construct in workflow.');
   }
+
+  auditPreCheckoutWorkingDirectories(workflowYaml);
 
   const jobA = extractJobBlock(workflowYaml, 'job_a_read_only_preflight');
   if (!jobA.includes('secrets.CLOUDFLARE_READONLY_API_TOKEN')) {

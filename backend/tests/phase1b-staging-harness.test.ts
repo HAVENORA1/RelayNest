@@ -20,6 +20,7 @@ import {
 } from '../scripts/phase1b-staging/common';
 import {
   auditJobAMigrationInspectionReadOnly,
+  auditPreCheckoutWorkingDirectories,
   auditWorkflowSecurityPolicy,
   evaluateEncryptionKeyLifecycle,
   EXPECTED_APPLIED_MIGRATIONS,
@@ -1168,5 +1169,35 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
       expect(() => parseJobATableCountsResponse(payload)).toThrow(/INVALID_TABLE_COUNT/);
       expectInlineFails(countsScript, payload);
     }
+  });
+
+  it('rejects any pre-checkout run step inheriting or targeting an un-checked-out working directory across all jobs', async () => {
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+    const wfPath = new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url);
+    const workflowYaml = await fs.readFile(wfPath, 'utf8');
+
+    expect(() => auditPreCheckoutWorkingDirectories(workflowYaml)).not.toThrow();
+
+    // Mutate Job A Step 2 back to missing working-directory override
+    const brokenJobAYaml = workflowYaml.replace(
+      '      - name: Validate pinned SHA inputs fail-closed\n        shell: bash\n        working-directory: ${{ github.workspace }}',
+      '      - name: Validate pinned SHA inputs fail-closed\n        shell: bash',
+    );
+    expect(() => auditPreCheckoutWorkingDirectories(brokenJobAYaml)).toThrow(
+      /JOB_PRECHECKOUT_WORKDIR_VIOLATION.*Validate pinned SHA inputs fail-closed.*job_a_read_only_preflight/,
+    );
+    expect(() => auditWorkflowSecurityPolicy(brokenJobAYaml)).toThrow(
+      /JOB_PRECHECKOUT_WORKDIR_VIOLATION/,
+    );
+
+    // Mutate another job (Job B) to run before checkout while inheriting backend-runtime/backend
+    const brokenJobBYaml = workflowYaml.replace(
+      '    steps:\n      - name: Checkout immutable backend runtime baseline (05890f7f)\n        uses: actions/checkout@v4\n        with:\n          ref: ${{ inputs.approved_backend_sha }}\n          path: backend-runtime\n\n      - name: Checkout pinned verification harness commit',
+      '    steps:\n      - name: Unsafe early check in Job B\n        shell: bash\n        run: |\n          echo hi\n      - name: Checkout immutable backend runtime baseline (05890f7f)\n        uses: actions/checkout@v4\n        with:\n          ref: ${{ inputs.approved_backend_sha }}\n          path: backend-runtime\n\n      - name: Checkout pinned verification harness commit',
+    );
+    expect(() => auditPreCheckoutWorkingDirectories(brokenJobBYaml)).toThrow(
+      /JOB_PRECHECKOUT_WORKDIR_VIOLATION.*Unsafe early check in Job B.*job_b_deploy_staging/,
+    );
   });
 });
