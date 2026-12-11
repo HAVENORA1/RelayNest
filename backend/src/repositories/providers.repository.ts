@@ -214,6 +214,22 @@ export class ProvidersRepository {
       .run();
   }
 
+  async resetHealthManual(id: string, now: number): Promise<void> {
+    await this.db
+      .prepare(
+        `UPDATE providers SET
+          health_status = 'unknown',
+          consecutive_failures = 0,
+          circuit_open_until = NULL,
+          last_error_code = NULL,
+          last_failure_at = NULL,
+          updated_at = ?
+        WHERE id = ?`,
+      )
+      .bind(now, id)
+      .run();
+  }
+
   async updateHealth(
     id: string,
     patch: {

@@ -7,7 +7,9 @@ import { AuditService } from './audit.service';
 import { AlertsService } from './alerts.service';
 import { QuotaService } from './quota.service';
 import { invalidatePublicModelsCache } from './cache';
+import type { AdapterTestOutcome, AdapterTestResult } from '../adapters/adapter.interface';
 import { resolveAdapter } from '../adapters';
+import { classifyTestConnectionException } from '../adapters/normalize';
 import { RelayNestError } from '../utils/errors';
 import { validateExtraHeaders, validateProviderUrl } from '../utils/ssrf';
 import { nowMs } from '../utils/time';
@@ -30,6 +32,7 @@ export interface ProviderDto {
   circuit_open_until: number | null;
   last_error_code: string | null;
   last_health_check_at: number | null;
+  last_failure_at: number | null;
   created_at: number;
   updated_at: number;
 }
@@ -59,6 +62,7 @@ export function toProviderDto(row: ProviderRow): ProviderDto {
     circuit_open_until: row.circuit_open_until,
     last_error_code: row.last_error_code,
     last_health_check_at: row.last_health_check_at,
+    last_failure_at: row.last_failure_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -270,8 +274,34 @@ export class ProviderService {
     await this.auditService.record('provider.delete', 'provider', id, { name: existing.name });
   }
 
+  async resetHealth(id: string): Promise<ProviderDto> {
+    const existing = await this.providersRepo.findById(id);
+    if (!existing) {
+      throw new RelayNestError({
+        httpStatus: 404,
+        code: 'not_found',
+        message: 'Provider not found.',
+        type: 'invalid_request_error',
+        retryable: false,
+      });
+    }
+
+    await this.providersRepo.resetHealthManual(id, nowMs());
+    await this.auditService.record('provider.reset_health', 'provider', id, {
+      name: existing.name,
+      previous_health_status: existing.health_status,
+      previous_consecutive_failures: existing.consecutive_failures,
+      had_open_circuit: existing.circuit_open_until !== null,
+    });
+
+    const updated = await this.providersRepo.findById(id);
+    return toProviderDto(updated!);
+  }
+
   async testConnection(id: string, requestId: string): Promise<{
     ok: boolean;
+    supported: boolean;
+    outcome: AdapterTestOutcome;
     latency_ms: number;
     message: string;
     credential_id?: string;
@@ -290,6 +320,31 @@ export class ProviderService {
     const hostAllowlist = await this.settingsService.getStringArray('security.provider_host_allowlist');
     validateProviderUrl(provider.base_url, { environment: this.env.ENVIRONMENT, hostAllowlist });
 
+    const adapter = resolveAdapter(provider.adapter_type, provider.base_url, provider.name);
+    if (provider.adapter_type === 'generic_http') {
+      const unsupported = await adapter.testConnection({
+        provider: {
+          id: provider.id,
+          name: provider.name,
+          baseUrl: provider.base_url,
+          authType: provider.auth_type,
+          authHeaderName: provider.auth_header_name,
+          requestPath: provider.request_path,
+          extraHeaders: {},
+          timeoutMs: provider.timeout_ms,
+        },
+        credential: { plaintextSecret: '' },
+        requestId,
+      });
+      return {
+        ok: false,
+        supported: false,
+        outcome: unsupported.outcome ?? 'unsupported',
+        latency_ms: 0,
+        message: unsupported.messageSafe,
+      };
+    }
+
     const creds = await this.credentialsRepo.listByProvider(id);
     const activeCred = creds.find((c) => c.enabled === 1) ?? creds[0];
     if (!activeCred) {
@@ -307,7 +362,6 @@ export class ProviderService {
       provider.id,
       activeCred.id,
     );
-    const adapter = resolveAdapter(provider.adapter_type, provider.base_url, provider.name);
     let extraHeaders: Record<string, string> = {};
     try {
       extraHeaders = JSON.parse(provider.extra_headers_json) as Record<string, string>;
@@ -315,7 +369,7 @@ export class ProviderService {
       extraHeaders = {};
     }
 
-    let result;
+    let result: AdapterTestResult;
     try {
       result = await adapter.testConnection({
         provider: {
@@ -332,19 +386,31 @@ export class ProviderService {
         requestId,
       });
     } catch (err) {
-      result = {
+      result = classifyTestConnectionException(err, 0);
+    }
+
+    if (result.supported === false || result.outcome === 'unsupported') {
+      return {
         ok: false,
-        latencyMs: 0,
-        messageSafe: err instanceof Error ? err.message : 'Connection test failed.',
+        supported: false,
+        outcome: 'unsupported',
+        latency_ms: result.latencyMs,
+        message: result.messageSafe,
+        credential_id: activeCred.id,
       };
     }
 
+    const outcome: AdapterTestOutcome = result.outcome ?? (result.ok ? 'ok' : 'error');
     const now = nowMs();
     await this.providersRepo.updateHealth(provider.id, {
       health_status: result.ok ? 'healthy' : 'degraded',
       consecutive_failures: result.ok ? 0 : provider.consecutive_failures + 1,
       circuit_open_until: result.ok ? null : provider.circuit_open_until,
-      last_error_code: result.ok ? null : 'test_failed',
+      last_error_code: result.ok
+        ? null
+        : outcome === 'timeout'
+          ? 'provider_timeout'
+          : (result.providerCode ?? outcome ?? 'test_failed'),
       last_health_check_at: now,
       updated_at: now,
     });
@@ -366,6 +432,8 @@ export class ProviderService {
 
     return {
       ok: result.ok,
+      supported: true,
+      outcome,
       latency_ms: result.latencyMs,
       message: result.messageSafe,
       credential_id: activeCred.id,

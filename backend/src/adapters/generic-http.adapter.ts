@@ -221,6 +221,8 @@ export class GenericHttpAdapter implements ProviderAdapter {
   async testConnection(ctx: AdapterExecutionContext): Promise<AdapterTestResult> {
     return {
       ok: false,
+      supported: false,
+      outcome: 'unsupported',
       latencyMs: 0,
       messageSafe: `Generic HTTP provider "${ctx.provider.name}" has no standardized test endpoint; test a configured model mapping instead.`,
     };

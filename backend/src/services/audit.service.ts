@@ -1,4 +1,8 @@
 import { AuditRepository, type AuditEventRow } from '../repositories/audit.repository';
+import {
+  sliceCompositeCursorPage,
+  type PaginationCursor,
+} from '../middleware/validation.middleware';
 import { redactValue, safeLog } from '../utils/redact';
 import { nowMs } from '../utils/time';
 
@@ -33,7 +37,15 @@ export class AuditService {
     }
   }
 
-  async list(limit = 50, cursorCreatedAt?: number): Promise<AuditEventRow[]> {
-    return this.auditRepo.list(limit, cursorCreatedAt);
+  async list(limit = 50, cursor?: PaginationCursor | number): Promise<AuditEventRow[]> {
+    return this.auditRepo.list(limit, cursor);
+  }
+
+  async listPage(
+    limit = 50,
+    cursor?: PaginationCursor | number,
+  ): Promise<{ items: AuditEventRow[]; next_cursor: string | null }> {
+    const rows = await this.auditRepo.list(limit + 1, cursor);
+    return sliceCompositeCursorPage(rows, limit);
   }
 }

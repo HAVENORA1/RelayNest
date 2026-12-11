@@ -1,3 +1,8 @@
+import {
+  buildCompositeCursorClause,
+  type PaginationCursor,
+} from '../middleware/validation.middleware';
+
 export interface AuditEventRow {
   id: string;
   actor: string;
@@ -30,16 +35,17 @@ export class AuditRepository {
       .run();
   }
 
-  async list(limit = 50, cursorCreatedAt?: number): Promise<AuditEventRow[]> {
-    if (cursorCreatedAt !== undefined) {
+  async list(limit = 50, cursor?: PaginationCursor | number): Promise<AuditEventRow[]> {
+    const cursorClause = buildCompositeCursorClause(cursor);
+    if (cursorClause.sql) {
       const res = await this.db
         .prepare(
           `SELECT * FROM audit_events
-           WHERE created_at < ?
+           WHERE ${cursorClause.sql}
            ORDER BY created_at DESC, id DESC
            LIMIT ?`,
         )
-        .bind(cursorCreatedAt, limit)
+        .bind(...cursorClause.params, limit)
         .all<AuditEventRow>();
       return res.results;
     }

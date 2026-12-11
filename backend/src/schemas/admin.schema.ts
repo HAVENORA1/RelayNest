@@ -228,6 +228,24 @@ export const KeyCreateSchema = z
   })
   .strict();
 
+export const KeyUpdateSchema = z
+  .object({
+    label: z.string().trim().min(1).max(80).optional(),
+    enabled: z.boolean().optional(),
+    rate_limit_per_min: z.number().int().min(1).max(1000).nullable().optional(),
+  })
+  .strict()
+  .refine(
+    (val) =>
+      val.label !== undefined ||
+      val.enabled !== undefined ||
+      val.rate_limit_per_min !== undefined,
+    {
+      message:
+        'At least one updatable field (label, enabled, rate_limit_per_min) must be provided.',
+    },
+  );
+
 export const RoutingUpdateSchema = z
   .object({
     selection_strategy: SelectionStrategySchema.optional(),

@@ -108,7 +108,82 @@ export async function readBoundedJsonBody(request: Request, maxBytes: number): P
   }
 }
 
-export function parsePaginationQuery(url: string): { limit: number; cursor?: number } {
+export interface PaginationCursor {
+  createdAt: number;
+  id?: string;
+}
+
+export function normalizeCursorInput(
+  cursor?: PaginationCursor | number,
+): PaginationCursor | undefined {
+  if (cursor === undefined) return undefined;
+  return typeof cursor === 'number' ? { createdAt: cursor } : cursor;
+}
+
+export function buildCompositeCursorClause(
+  cursor?: PaginationCursor | number,
+): { sql: string | null; params: unknown[] } {
+  const normalized = normalizeCursorInput(cursor);
+  if (!normalized) return { sql: null, params: [] };
+  if (normalized.id !== undefined) {
+    return {
+      sql: '(created_at < ? OR (created_at = ? AND id < ?))',
+      params: [normalized.createdAt, normalized.createdAt, normalized.id],
+    };
+  }
+  return {
+    sql: 'created_at < ?',
+    params: [normalized.createdAt],
+  };
+}
+
+export function sliceCompositeCursorPage<T extends { created_at: number; id: string }>(
+  rowsPlusOne: T[],
+  limit: number,
+): { items: T[]; next_cursor: string | null } {
+  const hasMore = rowsPlusOne.length > limit;
+  const items = hasMore ? rowsPlusOne.slice(0, limit) : rowsPlusOne;
+  const last = items[items.length - 1];
+  return {
+    items,
+    next_cursor: hasMore && last ? `${last.created_at}:${last.id}` : null,
+  };
+}
+
+function parseCursorValue(rawCursor: string): PaginationCursor {
+  const sepIdx = rawCursor.indexOf(':');
+  if (sepIdx === -1) {
+    const n = Number(rawCursor);
+    if (!Number.isFinite(n) || n < 0) {
+      throw new RelayNestError({
+        httpStatus: 422,
+        code: 'validation_failed',
+        message: 'Query parameter "cursor" must be a valid pagination cursor.',
+        type: 'invalid_request_error',
+        retryable: false,
+        param: 'cursor',
+      });
+    }
+    return { createdAt: n };
+  }
+
+  const tsRaw = rawCursor.slice(0, sepIdx);
+  const id = rawCursor.slice(sepIdx + 1);
+  const ts = tsRaw.trim() === '' ? Number.NaN : Number(tsRaw);
+  if (!Number.isFinite(ts) || ts < 0 || id.length === 0 || id.length > 256) {
+    throw new RelayNestError({
+      httpStatus: 422,
+      code: 'validation_failed',
+      message: 'Query parameter "cursor" must be a valid composite pagination cursor.',
+      type: 'invalid_request_error',
+      retryable: false,
+      param: 'cursor',
+    });
+  }
+  return { createdAt: ts, id };
+}
+
+export function parsePaginationQuery(url: string): { limit: number; cursor?: PaginationCursor } {
   const parsed = new URL(url);
   const rawLimit = parsed.searchParams.get('limit');
   let limit = 50;
@@ -128,21 +203,8 @@ export function parsePaginationQuery(url: string): { limit: number; cursor?: num
   }
 
   const rawCursor = parsed.searchParams.get('cursor');
-  let cursor: number | undefined;
-  if (rawCursor !== null && rawCursor !== '') {
-    const n = Number(rawCursor);
-    if (!Number.isFinite(n) || n < 0) {
-      throw new RelayNestError({
-        httpStatus: 422,
-        code: 'validation_failed',
-        message: 'Query parameter "cursor" must be a valid timestamp cursor.',
-        type: 'invalid_request_error',
-        retryable: false,
-        param: 'cursor',
-      });
-    }
-    cursor = n;
-  }
+  const cursor =
+    rawCursor !== null && rawCursor !== '' ? parseCursorValue(rawCursor) : undefined;
 
   return { limit, cursor };
 }

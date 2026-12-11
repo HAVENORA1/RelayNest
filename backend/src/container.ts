@@ -152,6 +152,7 @@ export function createContainer(
     quotas,
     settings,
     env,
+    routingRepo,
   );
   const groups = new FallbackGroupService(groupsRepo, modelsRepo, audit, env);
   const models = new ModelService(

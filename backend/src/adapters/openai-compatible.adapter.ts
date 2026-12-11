@@ -12,7 +12,13 @@ import type {
   StreamTranslationHooks,
   UsageReport,
 } from './adapter.interface';
-import { buildAuthHeaders, classifyStandardHttpError, joinProviderUrl, safeErrorMessage } from './normalize';
+import {
+  buildAuthHeaders,
+  classifyStandardHttpError,
+  executeHttpConnectionTest,
+  joinProviderUrl,
+  safeErrorMessage,
+} from './normalize';
 import { createOpenAISseTranslator } from './streaming';
 
 const MAX_PROVIDER_BODY_BYTES = 4 * 1024 * 1024;
@@ -138,34 +144,25 @@ export class OpenAICompatibleAdapter implements ProviderAdapter {
   }
 
   async testConnection(ctx: AdapterExecutionContext, signal?: AbortSignal): Promise<AdapterTestResult> {
-    const start = Date.now();
-    const url = joinProviderUrl(ctx.provider.baseUrl, '/models');
-    const headers = buildAuthHeaders(ctx);
-    delete headers['content-type'];
-
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: signal ?? AbortSignal.timeout(ctx.provider.timeoutMs),
+    return executeHttpConnectionTest({
+      ctx,
+      path: '/models',
+      redirectMessage: 'Provider returned an unexpected redirect.',
+      signal,
+      classifyError: (status, headers, text) => this.classifyError(ctx, status, headers, text),
+      onSuccess: (res, _text, latencyMs) => {
+        const quotaSnapshots = this.extractQuotaSnapshots(res.headers);
+        return {
+          ok: true,
+          supported: true,
+          outcome: 'ok',
+          providerStatus: res.status,
+          latencyMs,
+          messageSafe: `Connected (${res.status})`,
+          quotaSnapshots: quotaSnapshots.length > 0 ? quotaSnapshots : undefined,
+        };
+      },
     });
-
-    const latencyMs = Date.now() - start;
-    if (res.status >= 300 && res.status < 400) {
-      return { ok: false, latencyMs, messageSafe: 'Provider returned an unexpected redirect.' };
-    }
-    const text = await res.text();
-    if (!res.ok) {
-      const classified = this.classifyError(ctx, res.status, res.headers, text);
-      return { ok: false, latencyMs, messageSafe: classified.messageSafe };
-    }
-    const quotaSnapshots = this.extractQuotaSnapshots(res.headers);
-    return {
-      ok: true,
-      latencyMs,
-      messageSafe: `Connected (${res.status})`,
-      quotaSnapshots: quotaSnapshots.length > 0 ? quotaSnapshots : undefined,
-    };
   }
 
   async listRemoteModels(ctx: AdapterExecutionContext, signal?: AbortSignal): Promise<RemoteModel[]> {

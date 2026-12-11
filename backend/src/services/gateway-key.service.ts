@@ -100,6 +100,47 @@ export class GatewayKeyService {
     return toMaskedKeyDto(updated!);
   }
 
+  async update(
+    id: string,
+    input: { label?: string; enabled?: boolean; rate_limit_per_min?: number | null },
+  ): Promise<MaskedKeyDto> {
+    const existing = await this.keysRepo.findById(id);
+    if (!existing) {
+      throw new RelayNestError({
+        httpStatus: 404,
+        code: 'not_found',
+        message: 'Gateway API key not found.',
+        type: 'invalid_request_error',
+        retryable: false,
+      });
+    }
+
+    if (existing.revoked_at !== null && input.enabled === true) {
+      throw new RelayNestError({
+        httpStatus: 409,
+        code: 'conflict',
+        message: 'Revoked gateway API keys cannot be re-enabled.',
+        type: 'invalid_request_error',
+        retryable: false,
+      });
+    }
+
+    await this.keysRepo.update(id, {
+      label: input.label,
+      enabled: input.enabled !== undefined ? (input.enabled ? 1 : 0) : undefined,
+      rate_limit_per_min: input.rate_limit_per_min,
+    });
+
+    await this.auditService.record('key.update', 'gateway_client', id, {
+      label: input.label,
+      enabled: input.enabled,
+      rate_limit_per_min: input.rate_limit_per_min,
+    });
+
+    const updated = await this.keysRepo.findById(id);
+    return toMaskedKeyDto(updated!);
+  }
+
   async rotate(id: string): Promise<{ revoked: MaskedKeyDto; created: MaskedKeyDto & { key: string } }> {
     const existing = await this.keysRepo.findById(id);
     if (!existing) {

@@ -14,6 +14,7 @@ import type {
 import {
   buildAuthHeaders,
   classifyStandardHttpError,
+  executeHttpConnectionTest,
   extractJsonErrorCode,
   joinProviderUrl,
   safeErrorMessage,
@@ -237,29 +238,21 @@ export class GeminiAdapter implements ProviderAdapter {
   }
 
   async testConnection(ctx: AdapterExecutionContext, signal?: AbortSignal): Promise<AdapterTestResult> {
-    const start = Date.now();
-    const url = joinProviderUrl(ctx.provider.baseUrl, '/models');
-    const headers = buildAuthHeaders(ctx);
-    delete headers['content-type'];
-
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      redirect: 'manual',
-      signal: signal ?? AbortSignal.timeout(ctx.provider.timeoutMs),
+    return executeHttpConnectionTest({
+      ctx,
+      path: '/models',
+      redirectMessage: 'Gemini returned an unexpected redirect.',
+      signal,
+      classifyError: (status, headers, text) => this.classifyError(ctx, status, headers, text),
+      onSuccess: (res, _text, latencyMs) => ({
+        ok: true,
+        supported: true,
+        outcome: 'ok',
+        providerStatus: res.status,
+        latencyMs,
+        messageSafe: `Connected to Gemini (${res.status})`,
+      }),
     });
-
-    const latencyMs = Date.now() - start;
-    if (res.status >= 300 && res.status < 400) {
-      return { ok: false, latencyMs, messageSafe: 'Gemini returned an unexpected redirect.' };
-    }
-    const text = await res.text();
-    if (!res.ok) {
-      const classified = this.classifyError(ctx, res.status, res.headers, text);
-      return { ok: false, latencyMs, messageSafe: classified.messageSafe };
-    }
-
-    return { ok: true, latencyMs, messageSafe: `Connected to Gemini (${res.status})` };
   }
 
   async listRemoteModels(ctx: AdapterExecutionContext, signal?: AbortSignal): Promise<RemoteModel[]> {

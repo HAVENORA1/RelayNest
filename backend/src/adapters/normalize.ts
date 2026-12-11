@@ -1,4 +1,9 @@
-import type { AdapterExecutionContext, NormalizedProviderError } from './adapter.interface';
+import type {
+  AdapterExecutionContext,
+  AdapterTestOutcome,
+  AdapterTestResult,
+  NormalizedProviderError,
+} from './adapter.interface';
 import { redactString } from '../utils/redact';
 import { parseRetryAfterSeconds } from '../utils/time';
 
@@ -101,4 +106,116 @@ export function classifyStandardHttpError(
       : `Upstream provider rejected the request (HTTP ${status}).`,
     retryable: false,
   };
+}
+
+export function mapClassifiedErrorToTestOutcome(err: NormalizedProviderError): AdapterTestOutcome {
+  if (err.credentialInvalid || err.providerStatus === 401 || err.providerStatus === 403) {
+    return 'auth_failed';
+  }
+  if (
+    err.providerStatus === 429 ||
+    err.providerCode === 'rate_limited' ||
+    err.providerCode === 'RESOURCE_EXHAUSTED'
+  ) {
+    return 'rate_limited';
+  }
+  if (
+    err.providerStatus === 504 ||
+    err.providerStatus === 408 ||
+    err.providerCode === 'DEADLINE_EXCEEDED'
+  ) {
+    return 'timeout';
+  }
+  if (
+    (err.providerStatus !== undefined && err.providerStatus >= 500) ||
+    err.providerCode === 'UNAVAILABLE'
+  ) {
+    return 'upstream_unavailable';
+  }
+  return 'error';
+}
+
+export function classifyTestConnectionException(err: unknown, latencyMs: number): AdapterTestResult {
+  const errName = err instanceof Error ? err.name : '';
+  const errMsg = err instanceof Error ? err.message : '';
+  const isTimeout =
+    errName === 'TimeoutError' ||
+    errName === 'AbortError' ||
+    /\b(timed?\s*out|aborted due to timeout)\b/i.test(errMsg);
+
+  if (isTimeout) {
+    return {
+      ok: false,
+      supported: true,
+      outcome: 'timeout',
+      latencyMs,
+      messageSafe: 'Connection test timed out waiting for upstream provider.',
+    };
+  }
+
+  return {
+    ok: false,
+    supported: true,
+    outcome: 'network_error',
+    latencyMs,
+    messageSafe: errMsg
+      ? safeErrorMessage(errMsg, 'Network error while contacting upstream provider.')
+      : 'Network error while contacting upstream provider.',
+  };
+}
+
+export async function executeHttpConnectionTest(params: {
+  ctx: AdapterExecutionContext;
+  path: string;
+  redirectMessage: string;
+  signal?: AbortSignal;
+  classifyError: (status: number, headers: Headers, bodyText: string) => NormalizedProviderError;
+  onSuccess: (res: Response, bodyText: string, latencyMs: number) => AdapterTestResult;
+}): Promise<AdapterTestResult> {
+  const start = Date.now();
+  const url = joinProviderUrl(params.ctx.provider.baseUrl, params.path);
+  const headers = buildAuthHeaders(params.ctx);
+  delete headers['content-type'];
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: params.signal ?? AbortSignal.timeout(params.ctx.provider.timeoutMs),
+    });
+  } catch (err) {
+    return classifyTestConnectionException(err, Date.now() - start);
+  }
+
+  const latencyMs = Date.now() - start;
+  if (res.status >= 300 && res.status < 400) {
+    return {
+      ok: false,
+      supported: true,
+      outcome: 'redirect',
+      providerStatus: res.status,
+      latencyMs,
+      messageSafe: params.redirectMessage,
+    };
+  }
+
+  const text = await res.text();
+  if (!res.ok) {
+    const classified = params.classifyError(res.status, res.headers, text);
+    return {
+      ok: false,
+      supported: true,
+      outcome: mapClassifiedErrorToTestOutcome(classified),
+      providerStatus: classified.providerStatus ?? res.status,
+      providerCode: classified.providerCode,
+      retryAfterSeconds: classified.retryAfterSeconds,
+      credentialInvalid: classified.credentialInvalid,
+      latencyMs,
+      messageSafe: classified.messageSafe,
+    };
+  }
+
+  return params.onSuccess(res, text, latencyMs);
 }

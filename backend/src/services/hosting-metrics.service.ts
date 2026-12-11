@@ -148,6 +148,12 @@ export class HostingMetricsService {
 
     const cfWorkerReq = await this.readCloudflareMetricEnvelope('worker_requests_daily', 'requests', now, cfStaleAfterMs);
     const cfWorkerErr = await this.readCloudflareMetricEnvelope('worker_errors_daily', 'errors', now, cfStaleAfterMs);
+    const cfWorkerSubrequests = await this.readCloudflareMetricEnvelope(
+      'worker_subrequests_daily',
+      'subrequests',
+      now,
+      cfStaleAfterMs,
+    );
     const cfWorkerCpu = await this.readCloudflareMetricEnvelope('worker_cpu_p50_us', 'us', now, cfStaleAfterMs);
 
     let localGatewayRequests: MetricEnvelope;
@@ -219,6 +225,7 @@ export class HostingMetricsService {
       analytics_configured: Boolean(this.env.CF_ANALYTICS_TOKEN && this.env.CF_ACCOUNT_ID),
       worker_requests: cfWorkerReq,
       worker_errors: cfWorkerErr,
+      worker_subrequests_daily: cfWorkerSubrequests,
       worker_cpu_p50_us: cfWorkerCpu,
       gateway_requests: localGatewayRequests,
       d1_rows_written: d1RowsWritten,
