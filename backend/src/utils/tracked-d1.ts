@@ -1,5 +1,6 @@
 import {
   estimatePhysicalWritesForStatement,
+  isReadOnlySql,
   type WriteAccountingSnapshot,
 } from './d1-write-accounting';
 
@@ -182,7 +183,25 @@ class TrackedD1PreparedStatement implements D1PreparedStatement {
     return this.tracker.wrapStatementProxy(this.inner.bind(...values), this.ref);
   }
 
+  first<T = unknown>(colName: string): Promise<T | null>;
+  first<T = Record<string, unknown>>(): Promise<T | null>;
   async first<T = unknown>(colName?: string): Promise<T | null> {
+    if (isReadOnlySql(this.ref.sql)) {
+      const value =
+        colName !== undefined
+          ? await this.inner.first<T>(colName)
+          : await this.inner.first<T>();
+      this.tracker.recordStatementExecution(
+        this.ref.sql,
+        { changes: 0, rows_written: 0 },
+        null,
+        true,
+      );
+      return value ?? null;
+    }
+
+    // Mutating RETURNING queries (e.g., UPSERT/UPDATE ... RETURNING) require `meta` + first row
+    // so changes, D1 rows_written, and cold-vs-warm insert telemetry are captured accurately.
     const res = await this.inner.all<Record<string, unknown>>();
     const firstRow = res.results && res.results.length > 0 ? res.results[0]! : null;
     this.tracker.recordStatementExecution(

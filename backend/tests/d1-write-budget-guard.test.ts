@@ -6,6 +6,7 @@ import { InMemoryIpLimiter } from '../src/services/rate-limit.service';
 import {
   computeGatewayWorstCaseReservation,
   estimatePhysicalWritesForStatement,
+  isReadOnlySql,
 } from '../src/utils/d1-write-accounting';
 import { TrackedD1Database } from '../src/utils/tracked-d1';
 import { generatePrefixedKey, sha256Hex } from '../src/utils/crypto';
@@ -1258,5 +1259,110 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
       now: afterExtendedExpiry + 5,
     });
     expect(lateHb.active).toBe(false);
+  });
+
+  it('TrackedD1PreparedStatement.first() delegates read-only queries to inner.first() without calling inner.all() while preserving write accounting for RETURNING queries', async () => {
+    expect(isReadOnlySql('SELECT id FROM providers LIMIT 1')).toBe(true);
+    expect(isReadOnlySql('  -- leading note\n/* block */ SELECT 1')).toBe(true);
+    expect(isReadOnlySql('WITH c AS (SELECT 1 AS n) SELECT n FROM c')).toBe(true);
+    expect(isReadOnlySql('PRAGMA table_info(providers)')).toBe(true);
+    expect(isReadOnlySql('UPDATE providers SET enabled = 0 RETURNING id')).toBe(false);
+    expect(isReadOnlySql('WITH ins AS (INSERT INTO alerts(id) VALUES (1) RETURNING id) SELECT id FROM ins')).toBe(false);
+
+    let innerFirstCalls = 0;
+    let innerAllCalls = 0;
+    const rowsByQuery: Record<string, unknown> = {
+      'SELECT 0 AS val': { val: 0 },
+      'SELECT "" AS val': { val: '' },
+      'SELECT false AS val': { val: false },
+      'SELECT null AS val': null,
+    };
+
+    const fakeStmt = (sql: string): D1PreparedStatement => {
+      const stmt: D1PreparedStatement = {
+        bind: () => fakeStmt(sql),
+        first: (async <T = unknown>(colName?: string): Promise<T | null> => {
+          innerFirstCalls += 1;
+          if (sql.includes('UPDATE settings')) {
+            throw new Error('inner.first() should not be used for mutating RETURNING query');
+          }
+          const row = rowsByQuery[sql] as Record<string, unknown> | null | undefined;
+          if (row === null || row === undefined) return null;
+          if (colName !== undefined) return ((row[colName] as T | undefined) ?? null) as T | null;
+          return row as T;
+        }) as D1PreparedStatement['first'],
+        all: (async <T = Record<string, unknown>>() => {
+          innerAllCalls += 1;
+          if (sql.startsWith('SELECT')) {
+            throw new Error('inner.all() must NOT be called for read-only first() queries');
+          }
+          return {
+            success: true,
+            results: [{ id: 'row_1' } as T],
+            meta: {
+              duration: 1,
+              size_after: 0,
+              rows_read: 1,
+              rows_written: 1,
+              last_row_id: 1,
+              changed_db: true,
+              changes: 1,
+            },
+          };
+        }) as D1PreparedStatement['all'],
+        run: async () => {
+          throw new Error('unexpected run()');
+        },
+        raw: (async () => []) as unknown as D1PreparedStatement['raw'],
+      };
+      return stmt;
+    };
+
+    const mockInnerDb = {
+      prepare: (sql: string) => fakeStmt(sql),
+      dump: async () => new ArrayBuffer(0),
+      batch: async () => [],
+      exec: async () => ({ count: 0, duration: 0 }),
+    } as unknown as D1Database;
+
+    const tracked = new TrackedD1Database(mockInnerDb);
+    const snap0 = tracked.getSnapshot();
+
+    // Falsy values (0, '', false) and null must preserve exact semantics and NOT call inner.all()
+    expect(await tracked.prepare('SELECT 0 AS val').first<number>('val')).toBe(0);
+    expect(await tracked.prepare('SELECT "" AS val').first<string>('val')).toBe('');
+    expect(await tracked.prepare('SELECT false AS val').first<boolean>('val')).toBe(false);
+    expect(await tracked.prepare('SELECT null AS val').first()).toBeNull();
+    expect(await tracked.prepare('-- read comment\n/* block */ SELECT 0 AS val').first()).toBeNull();
+
+    expect(innerFirstCalls).toBe(5);
+    expect(innerAllCalls).toBe(0);
+
+    const snapAfterReads = tracked.getSnapshot();
+    expect(snapAfterReads.sqlStatements - snap0.sqlStatements).toBe(5);
+    expect(snapAfterReads.d1ApiCalls - snap0.d1ApiCalls).toBe(5);
+    expect(snapAfterReads.estimatedPhysicalWrites - snap0.estimatedPhysicalWrites).toBe(0);
+    expect(snapAfterReads.reportedMetaRowsWritten - snap0.reportedMetaRowsWritten).toBe(0);
+
+    // Mutating RETURNING statement preserves meta accounting via inner.all()
+    const mutatingRow = await tracked
+      .prepare("UPDATE d1_write_budget_daily SET reserved_writes = 1, updated_at = 1 WHERE utc_date = '2026-12-11' RETURNING id")
+      .first<{ id: string }>();
+    expect(mutatingRow).toEqual({ id: 'row_1' });
+    expect(innerAllCalls).toBe(1);
+    expect(innerFirstCalls).toBe(5);
+
+    const snapAfterWrite = tracked.getSnapshot();
+    expect(snapAfterWrite.reportedMetaRowsWritten - snapAfterReads.reportedMetaRowsWritten).toBe(1);
+    expect(snapAfterWrite.estimatedPhysicalWrites - snapAfterReads.estimatedPhysicalWrites).toBe(1);
+
+    // Also verify against real SqliteD1Database test helper
+    const bundle = await createTestEnv();
+    const realTracked = new TrackedD1Database(bundle.db);
+    const colVal = await realTracked
+      .prepare("SELECT value_json FROM settings WHERE key = 'security.d1_write_guard_enabled'")
+      .first<string>('value_json');
+    expect(colVal).toBe('false');
+    expect(await realTracked.prepare("SELECT value_json FROM settings WHERE key = 'missing_key'").first()).toBeNull();
   });
 });

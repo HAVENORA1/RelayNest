@@ -153,25 +153,45 @@ export const TABLE_INDEX_SPECS: Record<string, TableIndexSpec> = {
   },
 };
 
+function normalizeSqlWithoutLeadingComments(sql: string): string {
+  return sql
+    .replace(/^\s*(?:--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/\s*)*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Returns true only for read-only SELECT/PRAGMA/read-CTE queries (never for DML or write-CTEs).
+ */
+export function isReadOnlySql(sql: string): boolean {
+  const upper = normalizeSqlWithoutLeadingComments(sql).toUpperCase();
+  if (upper.startsWith('SELECT') || upper.startsWith('PRAGMA')) {
+    return true;
+  }
+  if (upper.startsWith('WITH')) {
+    return !/\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER)\b/.test(upper);
+  }
+  return false;
+}
+
 function parseTargetTable(sql: string): {
   op: 'select' | 'insert' | 'upsert' | 'update' | 'delete' | 'other';
   table: string | null;
 } {
-  const normalized = sql.replace(/\s+/g, ' ').trim();
-  const upper = normalized.toUpperCase();
-  if (upper.startsWith('SELECT') || upper.startsWith('WITH') || upper.startsWith('PRAGMA')) {
+  const normalized = normalizeSqlWithoutLeadingComments(sql);
+  if (isReadOnlySql(normalized)) {
     return { op: 'select', table: null };
   }
-  const insMatch = normalized.match(/^INSERT\s+(?:OR\s+\w+\s+)?INTO\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
+  const insMatch = normalized.match(/\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
   if (insMatch) {
     const isUpsert = /\bON\s+CONFLICT\b[\s\S]*\bDO\s+UPDATE\b/i.test(normalized);
     return { op: isUpsert ? 'upsert' : 'insert', table: insMatch[1]!.toLowerCase() };
   }
-  const updMatch = normalized.match(/^UPDATE\s+(?:OR\s+\w+\s+)?["`]?([a-zA-Z0-9_]+)["`]?/i);
+  const updMatch = normalized.match(/\bUPDATE\s+(?:OR\s+\w+\s+)?["`]?([a-zA-Z0-9_]+)["`]?/i);
   if (updMatch) {
     return { op: 'update', table: updMatch[1]!.toLowerCase() };
   }
-  const delMatch = normalized.match(/^DELETE\s+FROM\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
+  const delMatch = normalized.match(/\bDELETE\s+FROM\s+["`]?([a-zA-Z0-9_]+)["`]?/i);
   if (delMatch) {
     return { op: 'delete', table: delMatch[1]!.toLowerCase() };
   }

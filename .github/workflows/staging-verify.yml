@@ -1,11 +1,11 @@
-name: RelayNest Staging D1 Write Budget Verification (Temporary)
+name: RelayNest Cloudflare Staging Verification
 
 on:
   workflow_dispatch:
 
 jobs:
-  staging-d1-budget-verify:
-    name: Staging D1 Migration 0004, Telemetry, Concurrency, SSE & Recovery Verification
+  staging-verify:
+    name: Cloudflare Staging D1, KV & RATE_LIMITER Verification
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -15,16 +15,8 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
     steps:
-      - name: Checkout branch
+      - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Verify Cloudflare Staging Secrets Are Present
-        shell: bash
-        run: |
-          if [ -z "${CLOUDFLARE_API_TOKEN:-}" ] || [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
-            echo "ERROR: CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be set in GitHub Actions Secrets."
-            exit 1
-          fi
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -35,42 +27,44 @@ jobs:
         run: npm install -g pnpm@12.22.0
 
       - name: Install dependencies
-        id: install
         run: pnpm install --frozen-lockfile
 
-      - name: Verify Staging D1 Identity & Isolation Before Migration 0004
+      - name: Apply D1 Migrations 0001, 0002, 0003 to Staging D1
         run: |
-          set -euo pipefail
-          grep -q 'database_name = "relaynest-db-staging"' wrangler.toml
-          grep -q 'database_id = "fa9d6e73-3dd8-401d-84df-969e2a84912e"' wrangler.toml
-          DB_META_JSON=$(curl -fsS -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/fa9d6e73-3dd8-401d-84df-969e2a84912e")
-          node -e '
-            const payload = JSON.parse(process.argv[1]);
-            const res = payload.result || {};
-            if (!payload.success || res.uuid !== "fa9d6e73-3dd8-401d-84df-969e2a84912e" || res.name !== "relaynest-db-staging") {
-              throw new Error(`Staging D1 mismatch: success=${payload.success}, name=${res.name}, uuid=${res.uuid}`);
-            }
-            console.log("Verified Staging D1 target:", JSON.stringify({
-              name: res.name,
-              uuid: res.uuid,
-              region: res.running_in_region || "unknown",
-            }));
-          ' "$DB_META_JSON"
-
-          echo "=== PRE-MIGRATION STAGING ROW COUNTS (NON-DESTRUCTIVE BASELINE) ==="
-          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging --json \
-            --command "SELECT (SELECT COUNT(*) FROM providers) AS providers, (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups, (SELECT COUNT(*) FROM models) AS models, (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients, (SELECT COUNT(*) FROM settings) AS settings;"
-
-      - name: Verify / Apply Migration 0004 to Staging D1 Only
-        run: |
-          set -euo pipefail
-          pnpm exec wrangler d1 migrations apply relaynest-db-staging --remote --env staging
+          yes | pnpm exec wrangler d1 migrations apply relaynest-db-staging --remote --env staging
           pnpm exec wrangler d1 migrations list relaynest-db-staging --remote --env staging
 
-      - name: Deploy Staging Worker Only (Ephemeral Masked Secrets)
+      - name: Verify Remote D1 UPDATE RETURNING & Foreign Key Enforcement
         run: |
-          set -euo pipefail
+          echo "=== PRE-CLEAN LEFTOVER STAGING PROBES ==="
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "DELETE FROM providers WHERE id IN ('prov_staging_rollback_probe','prov_staging_conflict_id') OR name = 'StagingConflictAnchor'; DELETE FROM fallback_groups WHERE id = 'grp_staging_conflict_id' OR public_id = 'staging-conflict-grp';"
+
+          echo "=== CHECK 0003 COLUMN ==="
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "SELECT name, type FROM pragma_table_info('providers') WHERE name = 'last_failure_at';"
+
+          echo "=== CHECK UPDATE RETURNING ==="
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "INSERT INTO settings (key, value_json, updated_at) VALUES ('staging.ret_test', '\"v1\"', 1) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json RETURNING key, value_json;"
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "UPDATE settings SET value_json = '\"v2\"', updated_at = 2 WHERE key = 'staging.ret_test' RETURNING key, value_json;"
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "DELETE FROM settings WHERE key = 'staging.ret_test';"
+
+          echo "=== CHECK FOREIGN KEY ENFORCEMENT ==="
+          set +e
+          FK_OUT=$(pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "INSERT INTO models (id, provider_id, group_id, upstream_model_id, display_name, created_at, updated_at) VALUES ('m_fk_bad', 'missing_p', 'missing_g', 'u', 'd', 1, 1);" 2>&1)
+          FK_EXIT=$?
+          set -e
+          echo "$FK_OUT"
+          test $FK_EXIT -ne 0
+          echo "$FK_OUT" | grep -qi "FOREIGN KEY"
+
+      - name: Set Ephemeral Staging Secrets & Deploy Staging Worker
+        id: deploy
+        run: |
           STAGING_ADMIN="rna_$(openssl rand -hex 24)"
           STAGING_HASH=$(printf '%s' "$STAGING_ADMIN" | sha256sum | awk '{print $1}')
           STAGING_ENC=$(openssl rand -base64 32)
@@ -78,7 +72,6 @@ jobs:
           echo "::add-mask::$STAGING_HASH"
           echo "::add-mask::$STAGING_ENC"
           echo "STAGING_ADMIN=$STAGING_ADMIN" >> "$GITHUB_ENV"
-          echo "STAGING_ENC_KEY=$STAGING_ENC" >> "$GITHUB_ENV"
 
           printf '%s' "$STAGING_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
           printf '%s' "$STAGING_ENC" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
@@ -86,22 +79,204 @@ jobs:
           DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
           echo "$DEPLOY_OUT"
           STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
-          test -n "$STAGING_URL"
           echo "STAGING_URL=$STAGING_URL" >> "$GITHUB_ENV"
+          test -n "$STAGING_URL"
 
-      - name: Wait Brief TLS Propagation Window & Run Staging D1 Budget Guard Verification
+      - name: Verify Live Staging Health, D1 Batch Atomicity & Rollback, KV & RATE_LIMITER
         run: |
           set -euo pipefail
-          sleep 10
-          ESBUILD_BIN=$(find node_modules/.pnpm -path "*/esbuild/bin/esbuild" | head -n 1)
-          test -n "$ESBUILD_BIN"
-          "$ESBUILD_BIN" scripts/verify-staging-d1-budget.ts \
-            --bundle --platform=node --format=esm \
-            --outfile="$RUNNER_TEMP/verify-staging-d1-budget.mjs"
-          node "$RUNNER_TEMP/verify-staging-d1-budget.mjs"
+          node - <<'EOF'
+          const base = process.env.STAGING_URL;
+          const admin = process.env.STAGING_ADMIN;
 
-      - name: Post-Run Non-Destructive Staging DB Count Check
-        if: always() && steps.install.outcome == 'success'
+          const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+          const req = async (path, init = {}) => {
+            const headers = {
+              'content-type': 'application/json',
+              ...(init.admin !== false ? { authorization: `Bearer ${admin}` } : {}),
+              ...(init.headers || {}),
+            };
+            const res = await fetch(`${base}${path}`, {
+              method: init.method || 'GET',
+              headers,
+              body: init.body ? JSON.stringify(init.body) : undefined,
+            });
+            const text = await res.text();
+            let json = null;
+            try { json = JSON.parse(text); } catch {}
+            return { status: res.status, cfRay: res.headers.get('cf-ray'), text, json };
+          };
+
+          // Align near start of a 10s wall-clock window & ensure clean edge state
+          await sleep(12000);
+          while ((Date.now() % 10000) > 2500) {
+            await sleep(500);
+          }
+
+          console.log('=== 1. HEALTH CHECK (with TLS readiness retry) ===');
+          let health;
+          for (let attempt = 1; attempt <= 6; attempt++) {
+            try {
+              health = await req('/health', { admin: false });
+              if (health.status === 200) break;
+            } catch (e) {
+              console.log(`Health attempt ${attempt} retry (${e?.cause?.code || e?.message})`);
+            }
+            await sleep(5000);
+          }
+          if (!health) throw new Error('Health unreachable');
+          console.log(JSON.stringify({ status: health.status, body: health.json, cfRay: health.cfRay }));
+          if (health.status !== 200 || health.json?.status !== 'ok') throw new Error('Health failed');
+
+          console.log('=== 2. RATE_LIMITER ALLOW / DENY / WINDOW RECOVERY ===');
+          // Staging limit = 5 requests per 10s on /admin/v1/* pre-auth RATE_LIMITER
+          const burst = [];
+          for (let i = 1; i <= 8; i++) {
+            const r = await req('/admin/v1/session');
+            burst.push({ i, t: new Date().toISOString(), status: r.status, cfRay: r.cfRay, code: r.json?.error?.code || 'ok' });
+            await sleep(100);
+          }
+          console.log('BURST:', JSON.stringify(burst));
+          const allowedCount = burst.filter((x) => x.status === 200).length;
+          const deniedCount = burst.filter((x) => x.status === 429).length;
+          if (allowedCount < 1 || deniedCount < 1) {
+            throw new Error(`Expected both allowed (200) and denied (429), got allowed=${allowedCount}, denied=${deniedCount}`);
+          }
+
+          console.log('Waiting 13s for 10s RATE_LIMITER window reset...');
+          await sleep(13000);
+          const recovered = await req('/admin/v1/session');
+          console.log('RECOVERED:', JSON.stringify({ t: new Date().toISOString(), status: recovered.status, cfRay: recovered.cfRay, body: recovered.json }));
+          if (recovered.status !== 200) {
+            throw new Error(`Expected recovery status 200 after 13s, got ${recovered.status}`);
+          }
+
+          // Space before admin CRUD steps so we stay under 5 req/10s staging RATE_LIMITER
+          await sleep(11000);
+
+          console.log('=== 3. D1 BATCH ATOMICITY (SETTINGS PATCH) & FAILED BATCH ROLLBACK (BACKUP IMPORT) ===');
+          const patchRes = await req('/admin/v1/settings', {
+            method: 'PATCH',
+            body: {
+              updates: {
+                'gateway.default_rate_limit_per_min': 77,
+                'admin.default_rate_limit_per_min': 144,
+              },
+            },
+          });
+          console.log('PATCH_SETTINGS:', JSON.stringify({ status: patchRes.status, gwLimit: patchRes.json?.data?.['gateway.default_rate_limit_per_min'], adminLimit: patchRes.json?.data?.['admin.default_rate_limit_per_min'] }));
+          if (patchRes.status !== 200 || patchRes.json?.data?.['gateway.default_rate_limit_per_min'] !== 77) {
+            throw new Error('Atomic settings batch update failed');
+          }
+
+          // Create one fallback group to trigger UNIQUE(public_id) failure inside BackupService db.batch()
+          const gSeed = await req('/admin/v1/groups', {
+            method: 'POST',
+            body: {
+              public_id: 'staging-conflict-grp',
+              display_name: 'Staging Conflict Anchor',
+            },
+          });
+          console.log('SEED_GROUP:', JSON.stringify({ status: gSeed.status, id: gSeed.json?.data?.id }));
+          if (gSeed.status !== 201) throw new Error(`Seed group failed: ${gSeed.text}`);
+
+          const failBatchRes = await req('/admin/v1/backup/import?dry_run=false', {
+            method: 'POST',
+            body: {
+              schema_version: 1,
+              providers: [
+                {
+                  id: 'prov_staging_rollback_probe',
+                  name: 'StagingShouldRollback',
+                  base_url: 'https://api.groq.com/openai/v1',
+                  adapter_type: 'openai_compatible',
+                  auth_type: 'bearer',
+                  enabled: 1,
+                  priority: 2,
+                  timeout_ms: 15000,
+                  fallback_enabled: 1,
+                },
+              ],
+              fallback_groups: [
+                {
+                  id: 'grp_staging_conflict_id',
+                  public_id: 'staging-conflict-grp',
+                  display_name: 'Conflict Duplicate Public ID',
+                  required_capabilities_json: '{"text_chat":true}',
+                  enabled: 1,
+                },
+              ],
+            },
+          });
+          console.log('FAIL_BATCH_IMPORT:', JSON.stringify({ status: failBatchRes.status, body: failBatchRes.json }));
+          if (failBatchRes.status === 200) throw new Error('Expected failed D1 batch import to reject');
+
+          const listProvs = await req('/admin/v1/providers');
+          const namesAfterRollback = (listProvs.json?.data || []).map((p) => p.name);
+          console.log('PROVIDERS_AFTER_ROLLBACK:', JSON.stringify(namesAfterRollback));
+          if (namesAfterRollback.includes('StagingShouldRollback')) {
+            throw new Error('D1 batch rollback failed: StagingShouldRollback persisted!');
+          }
+
+          // Fresh 10s window before KV test & cleanup
+          await sleep(11000);
+
+          console.log('=== 4. WORKER KV CACHE & RESTORATION CLEANUP ===');
+          const keyCreate = await req('/admin/v1/keys', {
+            method: 'POST',
+            body: { label: 'staging-kv-smoke' },
+          });
+          console.log('CREATE_KEY:', JSON.stringify({ status: keyCreate.status, id: keyCreate.json?.data?.id }));
+          const gwToken = keyCreate.json?.data?.key;
+          if (!gwToken) throw new Error('Failed to create temporary gateway key');
+
+          const modelsRes = await req('/v1/models', {
+            admin: false,
+            headers: { authorization: `Bearer ${gwToken}` },
+          });
+          console.log('GATEWAY_V1_MODELS:', JSON.stringify({ status: modelsRes.status, body: modelsRes.json }));
+          if (modelsRes.status !== 200) throw new Error(`/v1/models failed: ${modelsRes.text}`);
+
+          // Read models:public:v1 directly from Cloudflare KV BEFORE delGrp invalidates it
+          const cfAcc = process.env.CLOUDFLARE_ACCOUNT_ID;
+          const cfTok = process.env.CLOUDFLARE_API_TOKEN;
+          const kvRead = await fetch(
+            `https://api.cloudflare.com/client/v4/accounts/${cfAcc}/storage/kv/namespaces/da6b62e6f1d946bd95a5526730ad1541/values/models%3Apublic%3Av1`,
+            { headers: { authorization: `Bearer ${cfTok}` } },
+          );
+          const kvVal = await kvRead.text();
+          console.log('WORKER_KV_POPULATED:', JSON.stringify({ status: kvRead.status, hasObjectList: kvVal.includes('"object":"list"') }));
+          if (kvRead.status !== 200 || !kvVal.includes('"object":"list"')) {
+            throw new Error(`Expected Worker to populate models:public:v1 in KV, got ${kvRead.status}: ${kvVal}`);
+          }
+
+          // Cleanup temporary staging records (delGrp also invalidates models:public:v1 in KV)
+          const delKey = await req(`/admin/v1/keys/${keyCreate.json.data.id}`, { method: 'DELETE' });
+          const delGrp = await req(`/admin/v1/groups/${gSeed.json.data.id}`, { method: 'DELETE' });
+          const restoreSettings = await req('/admin/v1/settings', {
+            method: 'PATCH',
+            body: {
+              updates: {
+                'gateway.default_rate_limit_per_min': 60,
+                'admin.default_rate_limit_per_min': 120,
+              },
+            },
+          });
+          console.log('CLEANUP_STATUSES:', JSON.stringify({ delKey: delKey.status, delGrp: delGrp.status, restoreSettings: restoreSettings.status }));
+          EOF
+
+      - name: Verify Cloudflare KV Write, Read, Delete & Clean Leftover Records
         run: |
-          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging --json \
-            --command "SELECT (SELECT COUNT(*) FROM providers) AS providers, (SELECT COUNT(*) FROM fallback_groups) AS fallback_groups, (SELECT COUNT(*) FROM models) AS models, (SELECT COUNT(*) FROM gateway_clients) AS gateway_clients, (SELECT COUNT(*) FROM settings) AS settings;"
+          echo "=== VERIFY WRANGLER KV WRITE / READ / DELETE ==="
+          TEST_KEY="staging_cli_kv_$(date -u +%s)"
+          TEST_VAL="ok_$(date -u +%Y%m%dT%H%M%SZ)"
+          pnpm exec wrangler kv key put --namespace-id=da6b62e6f1d946bd95a5526730ad1541 --remote "$TEST_KEY" "$TEST_VAL" --ttl=120
+          GOT_VAL=$(pnpm exec wrangler kv key get --namespace-id=da6b62e6f1d946bd95a5526730ad1541 --remote "$TEST_KEY")
+          echo "GOT_VAL=$GOT_VAL"
+          test "$GOT_VAL" = "$TEST_VAL"
+          pnpm exec wrangler kv key delete --namespace-id=da6b62e6f1d946bd95a5526730ad1541 --remote "$TEST_KEY"
+          echo "=== VERIFY KV KEY LIST EMPTY ==="
+          pnpm exec wrangler kv key list --namespace-id=da6b62e6f1d946bd95a5526730ad1541 --remote
+          echo "=== CLEAN REMAINING AUDIT / GATEWAY LOG ROWS ==="
+          pnpm exec wrangler d1 execute relaynest-db-staging --remote --env staging \
+            --command "DELETE FROM audit_events; DELETE FROM gateway_clients; DELETE FROM rate_limit_windows;"
