@@ -34,6 +34,7 @@ export class SqliteD1Database implements D1Database {
   readonly db: DatabaseSync;
   unavailable = false;
   failOnPattern: RegExp | null = null;
+  private batchTail: Promise<void> = Promise.resolve();
   stats: WriteStats = {
     totalChanges: 0,
     statementsExecuted: 0,
@@ -86,23 +87,32 @@ export class SqliteD1Database implements D1Database {
 
   async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
     this.assertAvailable('BATCH');
-    this.db.exec('BEGIN IMMEDIATE;');
-    try {
-      const results: D1Result<T>[] = [];
-      for (const stmt of statements) {
-        const res = await stmt.all<T>();
-        results.push(res);
-      }
-      this.db.exec('COMMIT;');
-      return results;
-    } catch (err) {
+    const runTx = async (): Promise<D1Result<T>[]> => {
+      this.db.exec('BEGIN IMMEDIATE;');
       try {
-        this.db.exec('ROLLBACK;');
-      } catch {
-        // ignore rollback error
+        const results: D1Result<T>[] = [];
+        for (const stmt of statements) {
+          const res = await stmt.all<T>();
+          results.push(res);
+        }
+        this.db.exec('COMMIT;');
+        return results;
+      } catch (err) {
+        try {
+          this.db.exec('ROLLBACK;');
+        } catch {
+          // ignore rollback error
+        }
+        throw err;
       }
-      throw err;
-    }
+    };
+
+    const next = this.batchTail.then(runTx, runTx);
+    this.batchTail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   async exec(query: string): Promise<D1ExecResult> {

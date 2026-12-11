@@ -4,9 +4,18 @@ import { KeysRepository } from '../repositories/keys.repository';
 import { RoutingService, type ResolvedCandidate } from './routing.service';
 import { FallbackService } from './fallback.service';
 import { EncryptionService } from './encryption.service';
+import type { UsageEventRow, GatewayRequestRow } from '../repositories/usage.repository';
 import { UsageService } from './usage.service';
 import { QuotaService } from './quota.service';
 import { SettingsService } from './settings.service';
+import {
+  getEffectiveMaxAttemptsForStage,
+  shouldSkipDetailedTelemetryForStage,
+  type StreamHeartbeatController,
+  type WriteBudgetReservationHandle,
+  type WriteBudgetService,
+} from './write-budget.service';
+import type { TrackedD1Database } from '../utils/tracked-d1';
 import { encodeSseErrorEvent } from '../adapters/streaming';
 import type { ValidatedChatRequest } from '../schemas/gateway.schema';
 import { RelayNestError } from '../utils/errors';
@@ -47,10 +56,35 @@ export class ExecutionService {
     req: ValidatedChatRequest;
     requestSignal?: AbortSignal;
     ctx?: { waitUntil(promise: Promise<unknown>): void };
+    writeBudget?: WriteBudgetService;
+    reservation?: WriteBudgetReservationHandle;
+    trackedDb?: TrackedD1Database;
+    heartbeatIntervalMs?: number;
+    leaseExtensionMs?: number;
+    heartbeatTimeoutMs?: number;
+    heartbeatMaxConsecutiveFailures?: number;
   }): Promise<ExecutionOutcome> {
-    const { requestId, requestStartMs, clientId, req, requestSignal } = input;
+    const { requestId, requestStartMs, clientId, req, requestSignal, reservation } = input;
     let attempts = 0;
     let resolvedPublicModel: string | null = req.model === 'auto' ? null : req.model;
+    const stageFlags = reservation?.enabled
+      ? shouldSkipDetailedTelemetryForStage(reservation.stage)
+      : {
+          shedQuotasAndTouches: false,
+          shedUsageEventsAndSuccessRequests: false,
+          shedAllNonCriticalWrites: false,
+        };
+    const recordAttemptShedAware = async (event: UsageEventRow, isRateLimit: boolean) => {
+      if (stageFlags.shedAllNonCriticalWrites) return;
+      await this.usageService.recordAttemptBestEffort(event, isRateLimit, {
+        skipEventInsert: stageFlags.shedUsageEventsAndSuccessRequests,
+      });
+    };
+    const recordGatewayShedAware = async (row: GatewayRequestRow) => {
+      if (stageFlags.shedAllNonCriticalWrites) return;
+      if (stageFlags.shedUsageEventsAndSuccessRequests && row.status === 'success') return;
+      await this.usageService.recordGatewayRequestBestEffort(row);
+    };
 
     try {
       const policy = await this.routingService.getActivePolicy();
@@ -81,6 +115,19 @@ export class ExecutionService {
           ? Math.min(streamMaxDurationMs, platformStreamCap)
           : streamMaxDurationMs;
       const deadlineMs = requestStartMs + effectiveOverallTimeoutMs;
+      const effectiveMaxTotalAttempts = reservation?.enabled
+        ? getEffectiveMaxAttemptsForStage(policy.max_total_attempts, reservation.stage)
+        : policy.max_total_attempts;
+
+      if (req.stream && input.writeBudget && reservation?.enabled) {
+        if (input.heartbeatIntervalMs !== undefined) {
+          reservation.heartbeatIntervalMs = input.heartbeatIntervalMs;
+        }
+        if (input.leaseExtensionMs !== undefined) {
+          reservation.leaseExtensionMs = input.leaseExtensionMs;
+        }
+        await input.writeBudget.upgradeToStreaming(reservation, effectiveStreamMaxMs);
+      }
 
       const candidates = await this.routingService.resolveCandidates(req, policy, nowMs());
 
@@ -91,7 +138,7 @@ export class ExecutionService {
       let sawAnyAuthError = false;
 
       for (const candidate of candidates) {
-        if (attempts >= policy.max_total_attempts) break;
+        if (attempts >= effectiveMaxTotalAttempts) break;
 
         if (attempts >= 1 && candidate.member.fallback_enabled !== 1) {
           continue;
@@ -228,7 +275,7 @@ export class ExecutionService {
           sawOnlyAuthErrors = false;
           lastError = normalizedErr;
           await this.fallbackService.recordFailure(candidate, normalizedErr, policy, nowMs());
-          await this.usageService.recordAttemptBestEffort(
+          await recordAttemptShedAware(
             {
               id: `usg_${crypto.randomUUID()}`,
               request_id: requestId,
@@ -278,7 +325,7 @@ export class ExecutionService {
           };
           sawOnlyAuthErrors = false;
           lastError = redirectErr;
-          await this.usageService.recordAttemptBestEffort(
+          await recordAttemptShedAware(
             {
               id: `usg_${crypto.randomUUID()}`,
               request_id: requestId,
@@ -320,7 +367,7 @@ export class ExecutionService {
           const isRateLimit = response.status === 429 || classified.providerCode === 'rate_limited' || classified.providerCode === 'RESOURCE_EXHAUSTED';
 
           await this.fallbackService.recordFailure(candidate, classified, policy, nowMs());
-          await this.usageService.recordAttemptBestEffort(
+          await recordAttemptShedAware(
             {
               id: `usg_${crypto.randomUUID()}`,
               request_id: requestId,
@@ -406,7 +453,7 @@ export class ExecutionService {
             sawOnlyAuthErrors = false;
             lastError = streamErr;
             await this.fallbackService.recordFailure(candidate, streamErr, policy, nowMs());
-            await this.usageService.recordAttemptBestEffort(
+            await recordAttemptShedAware(
               {
                 id: `usg_${crypto.randomUUID()}`,
                 request_id: requestId,
@@ -509,8 +556,10 @@ export class ExecutionService {
             if (streamSucceeded) {
               await this.fallbackService.recordSuccess(candidate, endNow);
             }
-            await this.keysRepo.touchLastUsedThrottled(clientId, endNow).catch(() => {});
-            await this.usageService.recordAttemptBestEffort(
+            if (!stageFlags.shedQuotasAndTouches) {
+              await this.keysRepo.touchLastUsedThrottled(clientId, endNow).catch(() => {});
+            }
+            await recordAttemptShedAware(
               {
                 id: `usg_${crypto.randomUUID()}`,
                 request_id: requestId,
@@ -533,7 +582,7 @@ export class ExecutionService {
               },
               false,
             );
-            await this.usageService.recordGatewayRequestBestEffort({
+            await recordGatewayShedAware({
               id: requestId,
               client_id: clientId,
               model_requested: req.model,
@@ -547,47 +596,104 @@ export class ExecutionService {
             });
           };
 
+          let timedOutReason: string | null = null;
+          let triggerReadAbort: (() => void) | null = null;
+          const abortReadPromise = new Promise<{ done: true; value: undefined }>((resolve) => {
+            triggerReadAbort = () => resolve({ done: true, value: undefined });
+          });
+          const abortActiveStream = (reason: string) => {
+            if (!timedOutReason) {
+              timedOutReason = reason;
+            }
+            triggerReadAbort?.();
+            reader.cancel(reason).catch(() => {});
+          };
+
+          let heartbeatController: StreamHeartbeatController | null = null;
+          if (input.writeBudget && reservation?.enabled) {
+            heartbeatController = input.writeBudget.createStreamHeartbeatController(reservation, {
+              intervalMs: input.heartbeatIntervalMs,
+              leaseExtensionMs: input.leaseExtensionMs,
+              heartbeatTimeoutMs: input.heartbeatTimeoutMs,
+              maxConsecutiveFailures: input.heartbeatMaxConsecutiveFailures,
+              onLostReservation: (reason) => {
+                abortActiveStream(reason);
+              },
+            });
+            try {
+              await heartbeatController.start();
+            } catch (startErr) {
+              await heartbeatController.stop().catch(() => {});
+              await reader.cancel('write_budget_startup_failed').catch(() => {});
+              await writer.abort('write_budget_startup_failed').catch(() => {});
+              await outWriter.close().catch(() => {});
+              await pipePromise.catch(() => {});
+              if (startErr instanceof RelayNestError) {
+                throw startErr;
+              }
+              throw new RelayNestError({
+                httpStatus: 503,
+                code: 'service_unavailable',
+                message: 'Stream write-budget lease could not be confirmed.',
+                type: 'api_error',
+                retryable: true,
+                retryAfterSeconds: 5,
+              });
+            }
+            reservation.handedOffToStream = true;
+          }
+
           const pumpPromise = (async () => {
             let idleTimer: ReturnType<typeof setTimeout> | null = null;
             let maxTimer: ReturnType<typeof setTimeout> | null = null;
             let streamErrored: string | null = null;
-            let timedOutReason: string | null = null;
 
             const resetIdle = () => {
               if (idleTimer) clearTimeout(idleTimer);
               idleTimer = setTimeout(() => {
-                timedOutReason = 'stream_idle_timeout';
-                reader.cancel('stream_idle_timeout').catch(() => {});
+                abortActiveStream('stream_idle_timeout');
               }, streamIdleTimeoutMs);
             };
 
             maxTimer = setTimeout(() => {
-              timedOutReason = 'stream_max_duration';
-              reader.cancel('stream_max_duration').catch(() => {});
+              abortActiveStream('stream_max_duration');
             }, effectiveStreamMaxMs);
 
             const onAbortMidStream = () => {
-              timedOutReason = 'client_disconnected';
-              reader.cancel('client_disconnected').catch(() => {});
+              abortActiveStream('client_disconnected');
             };
             requestSignal?.addEventListener('abort', onAbortMidStream, { once: true });
 
             try {
-              if (!firstChunk.done && firstChunk.value && !midStreamErrorCode) {
+              if (timedOutReason || heartbeatController?.isLost()) {
+                streamErrored = timedOutReason ?? heartbeatController?.getLossReason() ?? 'reservation_lost';
+              } else if (!firstChunk.done && firstChunk.value && !midStreamErrorCode) {
                 await writer.write(firstChunk.value);
               }
-              if (!firstChunk.done && !midStreamErrorCode) {
+              if (!streamErrored && !firstChunk.done && !midStreamErrorCode) {
                 resetIdle();
                 while (true) {
-                  const next = await reader.read();
-                  if (timedOutReason) {
-                    streamErrored = timedOutReason;
+                  if (timedOutReason || heartbeatController?.isLost()) {
+                    streamErrored =
+                      timedOutReason ?? heartbeatController?.getLossReason() ?? 'reservation_lost';
+                    break;
+                  }
+                  const next = await Promise.race([reader.read(), abortReadPromise]);
+                  if (timedOutReason || heartbeatController?.isLost()) {
+                    streamErrored =
+                      timedOutReason ?? heartbeatController?.getLossReason() ?? 'reservation_lost';
                     break;
                   }
                   if (next.done || midStreamErrorCode) break;
                   resetIdle();
                   if (next.value) {
                     await writer.write(next.value);
+                    if (timedOutReason || heartbeatController?.isLost()) {
+                      streamErrored =
+                        timedOutReason ?? heartbeatController?.getLossReason() ?? 'reservation_lost';
+                      reader.cancel(streamErrored).catch(() => {});
+                      break;
+                    }
                     if (midStreamErrorCode) {
                       reader.cancel(midStreamErrorCode).catch(() => {});
                       break;
@@ -604,12 +710,16 @@ export class ExecutionService {
               streamErrored =
                 midStreamErrorCode ??
                 timedOutReason ??
+                heartbeatController?.getLossReason() ??
                 (downstreamCancelled ? 'client_disconnected' : 'mid_stream_error');
               void err;
             } finally {
               if (idleTimer) clearTimeout(idleTimer);
               if (maxTimer) clearTimeout(maxTimer);
               requestSignal?.removeEventListener('abort', onAbortMidStream);
+              if (heartbeatController) {
+                await heartbeatController.stop();
+              }
               if (streamErrored && !midStreamErrorCode) {
                 await writer.abort(streamErrored).catch(() => {});
               } else {
@@ -623,11 +733,23 @@ export class ExecutionService {
                     ? 'Upstream stream timed out waiting for next chunk.'
                     : streamErrored === 'stream_max_duration'
                       ? 'Upstream stream exceeded maximum duration.'
-                      : 'Upstream stream failed mid-response.';
+                      : streamErrored === 'reservation_lost' ||
+                          streamErrored === 'heartbeat_failed' ||
+                          streamErrored === 'heartbeat_timeout'
+                        ? 'Gateway write-budget lease lost; stream terminated cleanly.'
+                        : 'Upstream stream failed mid-response.';
                 await outWriter.write(encodeSseErrorEvent(msgSafe, requestId)).catch(() => {});
               }
               await outWriter.close().catch(() => {});
               await finalizeStreamUsage(streamErrored === null, streamErrored);
+              if (input.writeBudget && reservation?.enabled && input.trackedDb) {
+                await input.writeBudget.reconcile(reservation, input.trackedDb, {
+                  hadUncertainFailure:
+                    streamErrored === 'heartbeat_failed' ||
+                    streamErrored === 'heartbeat_timeout' ||
+                    streamErrored === 'mid_stream_error',
+                });
+              }
             }
           })();
 
@@ -666,7 +788,7 @@ export class ExecutionService {
           sawOnlyAuthErrors = false;
           lastError = parseNorm;
           await this.fallbackService.recordFailure(candidate, parseNorm, policy, nowMs());
-          await this.usageService.recordAttemptBestEffort(
+          await recordAttemptShedAware(
             {
               id: `usg_${crypto.randomUUID()}`,
               request_id: requestId,
@@ -694,9 +816,11 @@ export class ExecutionService {
 
         const endNow = nowMs();
         await this.fallbackService.recordSuccess(candidate, endNow);
-        await this.keysRepo.touchLastUsedThrottled(clientId, endNow).catch(() => {});
+        if (!stageFlags.shedQuotasAndTouches) {
+          await this.keysRepo.touchLastUsedThrottled(clientId, endNow).catch(() => {});
+        }
 
-        if (parsedResult.quotaSnapshots && parsedResult.quotaSnapshots.length > 0) {
+        if (!stageFlags.shedQuotasAndTouches && parsedResult.quotaSnapshots && parsedResult.quotaSnapshots.length > 0) {
           await this.quotaService.saveSnapshots(
             candidate.member.provider_id,
             candidate.credential.id,
@@ -710,7 +834,7 @@ export class ExecutionService {
         const estOut = !provUsage && tokenEstimationEnabled ? estimateTokensFromText(assistantText) : null;
         const estTot = estIn !== null && estOut !== null ? estIn + estOut : null;
 
-        await this.usageService.recordAttemptBestEffort(
+        await recordAttemptShedAware(
           {
             id: `usg_${crypto.randomUUID()}`,
             request_id: requestId,
@@ -738,7 +862,7 @@ export class ExecutionService {
           false,
         );
 
-        await this.usageService.recordGatewayRequestBestEffort({
+        await recordGatewayShedAware({
           id: requestId,
           client_id: clientId,
           model_requested: req.model,
@@ -838,7 +962,7 @@ export class ExecutionService {
               ? 'service_error'
               : 'provider_error';
 
-      await this.usageService.recordGatewayRequestBestEffort({
+      await recordGatewayShedAware({
         id: requestId,
         client_id: clientId,
         model_requested: req.model,

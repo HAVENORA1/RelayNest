@@ -19,12 +19,14 @@ export class UsageService {
   async recordAttemptBestEffort(
     event: UsageEventRow,
     isRateLimit: boolean,
+    options?: { skipEventInsert?: boolean },
   ): Promise<void> {
     try {
       await this.usageRepo.recordAttemptAndDaily(
         event,
         utcDateString(event.created_at),
         isRateLimit,
+        options,
       );
     } catch (err) {
       safeLog('warn', 'usage_attempt_write_failed', {

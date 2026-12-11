@@ -2,11 +2,13 @@ import { RateLimitRepository } from '../repositories/rate-limit.repository';
 import { UsageRepository } from '../repositories/usage.repository';
 import { AuditRepository } from '../repositories/audit.repository';
 import { AlertsRepository } from '../repositories/alerts.repository';
+import type { WriteBudgetRepository } from '../repositories/write-budget.repository';
 import { AlertsService } from './alerts.service';
 import { SettingsService } from './settings.service';
 import { HostingMetricsService } from './hosting-metrics.service';
+import type { WriteBudgetService } from './write-budget.service';
 import { safeLog } from '../utils/redact';
-import { nowMs } from '../utils/time';
+import { nowMs, utcDateString } from '../utils/time';
 
 const DAY_MS = 86_400_000;
 
@@ -19,21 +21,54 @@ export class CronService {
     private readonly settingsService: SettingsService,
     private readonly hostingMetricsService: HostingMetricsService,
     private readonly alertsService?: AlertsService,
+    private readonly writeBudgetService?: WriteBudgetService,
+    private readonly writeBudgetRepo?: WriteBudgetRepository,
   ) {}
 
   async runHourly(options?: { forceDailyRetention?: boolean; now?: number }): Promise<{
     expiredRateLimitDeleted: number;
+    abandonedReservationsRecovered: number;
     analyticsUpdated: boolean;
     retentionRan: boolean;
     deletedCounts: Record<string, number>;
   }> {
     const now = options?.now ?? nowMs();
     let expiredRateLimitDeleted = 0;
+    let abandonedReservationsRecovered = 0;
     let analyticsUpdated = false;
     const deletedCounts: Record<string, number> = {};
 
     try {
-      expiredRateLimitDeleted = await this.rateLimitRepo.deleteExpired(now);
+      if (this.writeBudgetService) {
+        const recovery = await this.writeBudgetService.recoverExpiredReservations(now, 10);
+        abandonedReservationsRecovered = recovery.recoveredCount;
+      }
+    } catch (err) {
+      safeLog('warn', 'cron_reservation_recovery_failed', {
+        error: err instanceof Error ? err.message : 'unknown',
+      });
+    }
+
+    let budgetStatus: Awaited<ReturnType<WriteBudgetService['getBudgetStatus']>> | null = null;
+    try {
+      if (this.writeBudgetService) {
+        budgetStatus = await this.writeBudgetService.getBudgetStatus(now);
+      }
+    } catch {
+      budgetStatus = null;
+    }
+
+    try {
+      const rlBatch = budgetStatus?.guardEnabled ? Math.min(5000, Math.max(50, Math.floor((budgetStatus.dailyLimit * 0.05) / 3))) : 5000;
+      expiredRateLimitDeleted = await this.rateLimitRepo.deleteExpired(now, rlBatch);
+      if (budgetStatus?.guardEnabled && this.writeBudgetRepo && expiredRateLimitDeleted > 0) {
+        await this.writeBudgetRepo.incrementDirectWrites({
+          utcDate: utcDateString(now),
+          observedDelta: expiredRateLimitDeleted * 3 + 1,
+          estimatedDelta: expiredRateLimitDeleted * 3 + 1,
+          now,
+        });
+      }
     } catch (err) {
       safeLog('warn', 'cron_rate_limit_cleanup_failed', {
         error: err instanceof Error ? err.message : 'unknown',
@@ -85,7 +120,12 @@ export class CronService {
     }
 
     const utcHour = new Date(now).getUTCHours();
-    const shouldRunRetention = options?.forceDailyRetention || utcHour === 0;
+    const retentionBlockedByBudget = Boolean(
+      (this.writeBudgetService && budgetStatus === null) ||
+      (budgetStatus?.guardEnabled && budgetStatus.stage >= 75),
+    );
+    const shouldRunRetention =
+      Boolean(options?.forceDailyRetention || utcHour === 0) && !retentionBlockedByBudget;
     if (shouldRunRetention) {
       try {
         const [
@@ -102,12 +142,67 @@ export class CronService {
           this.settingsService.getNumber('alerts.retention_days', 90),
         ]);
 
-        deletedCounts.usage_events = await this.usageRepo.deleteOldUsageEvents(now - usageDays * DAY_MS);
-        deletedCounts.gateway_requests = await this.usageRepo.deleteOldGatewayRequests(now - gwReqDays * DAY_MS);
-        deletedCounts.hosting_metrics = await this.usageRepo.deleteOldHostingMetrics(now - hostingDays * DAY_MS);
-        deletedCounts.audit_events = await this.auditRepo.deleteOld(now - auditDays * DAY_MS);
-        deletedCounts.alert_events = await this.alertsRepo.deleteOldResolved(now - alertsDays * DAY_MS);
-        deletedCounts.quota_snapshots = await this.usageRepo.deleteOldQuotaSnapshots(now - 7 * DAY_MS);
+        // Cap midnight retention deletes when guard is enabled so cleanup stays <= 10% of daily limit
+        const maxRetentionWrites = budgetStatus?.guardEnabled
+          ? Math.max(100, Math.floor(budgetStatus.dailyLimit * 0.1))
+          : Number.POSITIVE_INFINITY;
+        let remainingRetentionWrites = maxRetentionWrites;
+
+        const batchForWeight = (weight: number): number => {
+          if (!Number.isFinite(remainingRetentionWrites)) return 5000;
+          return Math.max(0, Math.min(5000, Math.floor(remainingRetentionWrites / weight)));
+        };
+
+        const usageBatch = batchForWeight(7);
+        deletedCounts.usage_events = usageBatch > 0 ? await this.usageRepo.deleteOldUsageEvents(now - usageDays * DAY_MS, usageBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.usage_events * 7;
+
+        const gwBatch = batchForWeight(4);
+        deletedCounts.gateway_requests = gwBatch > 0 ? await this.usageRepo.deleteOldGatewayRequests(now - gwReqDays * DAY_MS, gwBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.gateway_requests * 4;
+
+        const hostBatch = batchForWeight(3);
+        deletedCounts.hosting_metrics = hostBatch > 0 ? await this.usageRepo.deleteOldHostingMetrics(now - hostingDays * DAY_MS, hostBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.hosting_metrics * 3;
+
+        const auditBatch = batchForWeight(4);
+        deletedCounts.audit_events = auditBatch > 0 ? await this.auditRepo.deleteOld(now - auditDays * DAY_MS, auditBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.audit_events * 4;
+
+        const alertBatch = batchForWeight(4);
+        deletedCounts.alert_events = alertBatch > 0 ? await this.alertsRepo.deleteOldResolved(now - alertsDays * DAY_MS, alertBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.alert_events * 4;
+
+        const quotaBatch = batchForWeight(3);
+        deletedCounts.quota_snapshots = quotaBatch > 0 ? await this.usageRepo.deleteOldQuotaSnapshots(now - 7 * DAY_MS, quotaBatch) : 0;
+        remainingRetentionWrites -= deletedCounts.quota_snapshots * 3;
+
+        if (this.writeBudgetRepo) {
+          const rsvBatch = Math.min(500, batchForWeight(3));
+          deletedCounts.d1_write_reservations = rsvBatch > 0
+            ? await this.writeBudgetRepo.deleteOldClosedReservations(now - 7 * DAY_MS, rsvBatch)
+            : 0;
+          remainingRetentionWrites -= deletedCounts.d1_write_reservations * 3;
+        }
+
+        if (budgetStatus?.guardEnabled && this.writeBudgetRepo) {
+          const totalWritten =
+            deletedCounts.usage_events * 7 +
+            deletedCounts.gateway_requests * 4 +
+            deletedCounts.hosting_metrics * 3 +
+            deletedCounts.audit_events * 4 +
+            deletedCounts.alert_events * 4 +
+            deletedCounts.quota_snapshots * 3 +
+            (deletedCounts.d1_write_reservations ?? 0) * 3;
+          if (totalWritten > 0) {
+            await this.writeBudgetRepo.incrementDirectWrites({
+              utcDate: utcDateString(now),
+              observedDelta: totalWritten + 1,
+              estimatedDelta: totalWritten + 1,
+              now,
+            });
+          }
+        }
       } catch (err) {
         safeLog('warn', 'cron_daily_retention_failed', {
           error: err instanceof Error ? err.message : 'unknown',
@@ -117,6 +212,7 @@ export class CronService {
 
     return {
       expiredRateLimitDeleted,
+      abandonedReservationsRecovered,
       analyticsUpdated,
       retentionRan: shouldRunRetention,
       deletedCounts,

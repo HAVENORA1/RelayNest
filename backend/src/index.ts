@@ -15,7 +15,7 @@ import {
 } from './services/rate-limit.service';
 import { createHealthRoutes } from './routes/health.routes';
 import { createModelsRoutes } from './routes/models.routes';
-import { createGatewayRoutes } from './routes/gateway.routes';
+import { createGatewayRoutes, type GatewayRouteOptions } from './routes/gateway.routes';
 import { createAdminSessionRoutes } from './routes/admin/session.routes';
 import { createAdminDashboardRoutes } from './routes/admin/dashboard.routes';
 import { createAdminProvidersRoutes } from './routes/admin/providers.routes';
@@ -36,6 +36,7 @@ import { safeLog } from './utils/redact';
 
 export interface AppOptions {
   preAuthLimiter?: InMemoryIpLimiter;
+  gatewayOptions?: GatewayRouteOptions;
 }
 
 export function createApp(options?: AppOptions): Hono<{
@@ -54,7 +55,7 @@ export function createApp(options?: AppOptions): Hono<{
 
   // Gateway routes (Bearer rn_...)
   app.route('/', createModelsRoutes());
-  app.route('/', createGatewayRoutes());
+  app.route('/', createGatewayRoutes(options?.gatewayOptions));
 
   // Admin routes: pre-auth IP rate limit -> admin Bearer rna_... auth -> post-auth D1 global rate limit
   const admin = new Hono<{ Bindings: Env; Variables: AppVariables }>();

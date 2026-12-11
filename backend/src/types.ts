@@ -1,3 +1,6 @@
+import type { WriteBudgetReservationHandle } from './services/write-budget.service';
+import type { TrackedD1Database } from './utils/tracked-d1';
+
 export interface RateLimitBinding {
   limit(options: { key: string }): Promise<{ success: boolean }>;
 }
@@ -27,6 +30,8 @@ export interface AppVariables {
   requestStartMs: number;
   client?: GatewayClientContext;
   isAdmin?: boolean;
+  trackedDb?: TrackedD1Database;
+  writeReservation?: WriteBudgetReservationHandle;
   rateLimitInfo?: {
     limit: number;
     remaining: number;

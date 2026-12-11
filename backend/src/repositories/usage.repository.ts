@@ -91,6 +91,7 @@ export class UsageRepository {
     event: UsageEventRow,
     dailyDate: string,
     isRateLimit: boolean,
+    options?: { skipEventInsert?: boolean },
   ): Promise<void> {
     const isSuccess = event.status === 'success' ? 1 : 0;
     const isFailure = event.status === 'error' ? 1 : 0;
@@ -172,8 +173,12 @@ export class UsageRepository {
           estTot,
           event.created_at,
         );
-      await this.db.batch([insertEvent, upsertDaily]);
-    } else {
+      if (options?.skipEventInsert) {
+        await upsertDaily.run();
+      } else {
+        await this.db.batch([insertEvent, upsertDaily]);
+      }
+    } else if (!options?.skipEventInsert) {
       await insertEvent.run();
     }
   }
