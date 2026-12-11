@@ -1,5 +1,4 @@
 import type { Env } from './types';
-import { dayWindowStart, nowMs, utcDateString } from './utils/time';
 import { ProvidersRepository } from './repositories/providers.repository';
 import { CredentialsRepository } from './repositories/credentials.repository';
 import { FallbackGroupsRepository } from './repositories/fallback-groups.repository';
@@ -11,11 +10,13 @@ import { UsageRepository } from './repositories/usage.repository';
 import { SettingsRepository } from './repositories/settings.repository';
 import { AlertsRepository } from './repositories/alerts.repository';
 import { AuditRepository } from './repositories/audit.repository';
+import { WriteBudgetRepository } from './repositories/write-budget.repository';
 import { EncryptionService } from './services/encryption.service';
 import { AuthService } from './services/auth.service';
 import { AuditService } from './services/audit.service';
 import { SettingsService } from './services/settings.service';
 import { AlertsService } from './services/alerts.service';
+import { WriteBudgetService } from './services/write-budget.service';
 import {
   InMemoryIpLimiter,
   RateLimitService,
@@ -51,6 +52,7 @@ export interface AppContainer {
     settings: SettingsRepository;
     alerts: AlertsRepository;
     audit: AuditRepository;
+    writeBudget: WriteBudgetRepository;
   };
   services: {
     encryption: EncryptionService;
@@ -58,6 +60,7 @@ export interface AppContainer {
     audit: AuditService;
     settings: SettingsService;
     alerts: AlertsService;
+    writeBudget: WriteBudgetService;
     rateLimit: RateLimitService;
     health: HealthService;
     providers: ProviderService;
@@ -94,46 +97,17 @@ export function createContainer(
   const settingsRepo = new SettingsRepository(env.DB);
   const alertsRepo = new AlertsRepository(env.DB);
   const auditRepo = new AuditRepository(env.DB);
+  const writeBudgetRepo = new WriteBudgetRepository(env.DB);
 
   const encryption = new EncryptionService(env);
   const auth = new AuthService(keysRepo);
   const audit = new AuditService(auditRepo);
   const settings = new SettingsService(settingsRepo);
   const alerts = new AlertsService(alertsRepo, settings);
+  const writeBudget = new WriteBudgetService(writeBudgetRepo, usageRepo, settings, alerts);
   const rateLimit = new RateLimitService(rateLimitRepo, settings, preAuthLimiter);
   const health = new HealthService(env.DB, settingsRepo);
-  const shouldShedTelemetry = async (): Promise<boolean> => {
-    try {
-      const guardEnabled = await settings.getBoolean('security.d1_write_guard_enabled', false);
-      if (!guardEnabled) return false;
-      const now = nowMs();
-      const all = await settings.getAll();
-      const d1Plan = all['plan.d1'] as { rows_written_per_day?: number } | undefined;
-      const dailyLimit =
-        typeof d1Plan?.rows_written_per_day === 'number' && d1Plan.rows_written_per_day > 0
-          ? d1Plan.rows_written_per_day
-          : 100_000;
-      const [gw, att] = await Promise.all([
-        usageRepo.getTodayGatewaySummary(dayWindowStart(now)),
-        usageRepo.getTodayAttemptSummary(utcDateString(now)),
-      ]);
-      const estWrites = gw.gatewayRequests * 2 + att.attempts * 4;
-      if (estWrites >= dailyLimit * 0.9) {
-        await alerts.raiseDeduped({
-          type: 'hosting_threshold',
-          severity: 'emergency',
-          title: 'D1 write guard activated (shedding non-critical telemetry)',
-          detail: `Estimated local D1 writes (${estWrites}) reached >= 90% of configured threshold (${dailyLimit}).`,
-          resourceType: 'd1',
-          resourceId: 'relaynest-db',
-        });
-        return true;
-      }
-      return false;
-    } catch {
-      return false;
-    }
-  };
+  const shouldShedTelemetry = (): Promise<boolean> => writeBudget.shouldShedTelemetry();
 
   const quotas = new QuotaService(usageRepo, credentialsRepo, alerts, shouldShedTelemetry);
   const usage = new UsageService(usageRepo);
@@ -210,6 +184,8 @@ export function createContainer(
     settings,
     hosting,
     alerts,
+    writeBudget,
+    writeBudgetRepo,
   );
 
   return {
@@ -227,6 +203,7 @@ export function createContainer(
       settings: settingsRepo,
       alerts: alertsRepo,
       audit: auditRepo,
+      writeBudget: writeBudgetRepo,
     },
     services: {
       encryption,
@@ -234,6 +211,7 @@ export function createContainer(
       audit,
       settings,
       alerts,
+      writeBudget,
       rateLimit,
       health,
       providers,

@@ -5,10 +5,19 @@ import { createGatewayAuthMiddleware } from '../middleware/auth.middleware';
 import { createGatewayRateLimitMiddleware } from '../middleware/rate-limit.middleware';
 import { readBoundedJsonBody } from '../middleware/validation.middleware';
 import { validateChatCompletionBody, type ValidatedChatRequest } from '../schemas/gateway.schema';
+import { shouldSkipDetailedTelemetryForStage } from '../services/write-budget.service';
+import { TrackedD1Database } from '../utils/tracked-d1';
 import { RelayNestError } from '../utils/errors';
 import { nowMs } from '../utils/time';
 
-export function createGatewayRoutes(): Hono<{
+export interface GatewayRouteOptions {
+  heartbeatIntervalMs?: number;
+  leaseExtensionMs?: number;
+  heartbeatTimeoutMs?: number;
+  heartbeatMaxConsecutiveFailures?: number;
+}
+
+export function createGatewayRoutes(options?: GatewayRouteOptions): Hono<{
   Bindings: Env;
   Variables: AppVariables;
 }> {
@@ -17,12 +26,77 @@ export function createGatewayRoutes(): Hono<{
   router.post(
     '/v1/chat/completions',
     createGatewayAuthMiddleware(),
+    async (c, next) => {
+      const requestId = c.get('requestId');
+      const trackedDb = new TrackedD1Database(c.env.DB);
+      c.set('trackedDb', trackedDb);
+      const { services } = createContainer({ ...c.env, DB: trackedDb });
+
+      // Reserve worst-case write budget BEFORE rate-limit DB writes execute when guard is enabled
+      let policyAttempts = 3;
+      let overallTimeoutMs = 60_000;
+      let streamMaxMs = 600_000;
+      try {
+        const guardEnabled = await services.writeBudget.isGuardEnabled();
+        if (guardEnabled) {
+          const [policy, platformReqCap, platformStreamCap, configuredStreamMax] = await Promise.all([
+            services.routing.getActivePolicy(),
+            services.settings.getVerifiedPlatformRequestCapMs(),
+            services.settings.getVerifiedPlatformStreamCapMs(),
+            services.settings.getNumber('gateway.stream_max_duration_ms', 600_000),
+          ]);
+          policyAttempts = policy.max_total_attempts;
+          overallTimeoutMs =
+            platformReqCap !== null
+              ? Math.min(policy.request_timeout_ms, platformReqCap)
+              : policy.request_timeout_ms;
+          streamMaxMs =
+            platformStreamCap !== null
+              ? Math.min(configuredStreamMax, platformStreamCap)
+              : configuredStreamMax;
+        }
+      } catch (err) {
+        if (err instanceof RelayNestError) throw err;
+        throw new RelayNestError({
+          httpStatus: 503,
+          code: 'service_unavailable',
+          message: 'D1 write-budget guard configuration is temporarily unavailable.',
+          type: 'api_error',
+          retryable: true,
+          retryAfterSeconds: 5,
+        });
+      }
+
+      const reservation = await services.writeBudget.beginGatewayReservation({
+        requestId,
+        isStreaming: false,
+        maxAttempts: policyAttempts,
+        overallTimeoutMs,
+        streamMaxDurationMs: streamMaxMs,
+        heartbeatIntervalMs: options?.heartbeatIntervalMs,
+        trackedDb,
+      });
+      c.set('writeReservation', reservation);
+
+      try {
+        await next();
+      } finally {
+        if (reservation.enabled && !reservation.handedOffToStream) {
+          await services.writeBudget.reconcile(reservation, trackedDb, {
+            hadUncertainFailure: Boolean(c.error),
+          });
+        }
+      }
+    },
     createGatewayRateLimitMiddleware(),
     async (c) => {
       const requestId = c.get('requestId');
       const requestStartMs = c.get('requestStartMs');
       const client = c.get('client')!;
-      const { services } = createContainer(c.env);
+      const trackedDb = c.get('trackedDb');
+      const reservation = c.get('writeReservation');
+      const reqEnv: Env = trackedDb ? { ...c.env, DB: trackedDb } : c.env;
+      const { services } = createContainer(reqEnv);
 
       let validated: ValidatedChatRequest;
       let rawModelRequested: string | null = null;
@@ -66,18 +140,23 @@ export function createGatewayRoutes(): Hono<{
                 retryable: false,
               });
 
-        await services.usage.recordGatewayRequestBestEffort({
-          id: requestId,
-          client_id: client.id,
-          model_requested: rawModelRequested,
-          model_resolved: null,
-          status: relayErr.httpStatus >= 500 ? 'service_error' : 'client_error',
-          http_status: relayErr.httpStatus,
-          attempts: 0,
-          error_code: relayErr.code,
-          duration_ms: endNow - requestStartMs,
-          created_at: endNow,
-        });
+        const stageFlags = reservation?.enabled
+          ? shouldSkipDetailedTelemetryForStage(reservation.stage)
+          : { shedAllNonCriticalWrites: false };
+        if (!stageFlags.shedAllNonCriticalWrites) {
+          await services.usage.recordGatewayRequestBestEffort({
+            id: requestId,
+            client_id: client.id,
+            model_requested: rawModelRequested,
+            model_resolved: null,
+            status: relayErr.httpStatus >= 500 ? 'service_error' : 'client_error',
+            http_status: relayErr.httpStatus,
+            attempts: 0,
+            error_code: relayErr.code,
+            duration_ms: endNow - requestStartMs,
+            created_at: endNow,
+          });
+        }
         throw relayErr;
       }
 
@@ -95,6 +174,13 @@ export function createGatewayRoutes(): Hono<{
         req: validated,
         requestSignal: c.req.raw.signal,
         ctx: execCtx,
+        writeBudget: services.writeBudget,
+        reservation,
+        trackedDb,
+        heartbeatIntervalMs: options?.heartbeatIntervalMs,
+        leaseExtensionMs: options?.leaseExtensionMs,
+        heartbeatTimeoutMs: options?.heartbeatTimeoutMs,
+        heartbeatMaxConsecutiveFailures: options?.heartbeatMaxConsecutiveFailures,
       });
 
       const headers = new Headers();

@@ -19,9 +19,10 @@ export function createGatewayRateLimitMiddleware(): MiddlewareHandler<{
       await next();
       return;
     }
+    const db = c.get('trackedDb') ?? c.env.DB;
     const rateLimitService = new RateLimitService(
-      new RateLimitRepository(c.env.DB),
-      new SettingsService(new SettingsRepository(c.env.DB)),
+      new RateLimitRepository(db),
+      new SettingsService(new SettingsRepository(db)),
     );
     const info = await rateLimitService.enforceGatewayLimit(client.id, client.rateLimitPerMin);
     c.set('rateLimitInfo', info);
@@ -54,9 +55,10 @@ export function createPostAuthAdminRateLimitMiddleware(): MiddlewareHandler<{
   Variables: AppVariables;
 }> {
   return async (c, next) => {
+    const db = c.get('trackedDb') ?? c.env.DB;
     const rateLimitService = new RateLimitService(
-      new RateLimitRepository(c.env.DB),
-      new SettingsService(new SettingsRepository(c.env.DB)),
+      new RateLimitRepository(db),
+      new SettingsService(new SettingsRepository(db)),
     );
     const info = await rateLimitService.enforcePostAuthAdminGlobal();
     c.set('rateLimitInfo', info);

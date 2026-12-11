@@ -29,6 +29,8 @@ describe('D1 Migrations & Constraints', () => {
         'audit_events',
         'rate_limit_windows',
         'settings',
+        'd1_write_budget_daily',
+        'd1_write_reservations',
       ]),
     );
 
