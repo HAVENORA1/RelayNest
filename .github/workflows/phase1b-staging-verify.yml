@@ -91,6 +91,7 @@ jobs:
   job_a_read_only_preflight:
     name: Job A — Read-Only Cloudflare & Staging Preflight
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Strictly NO environment: staging — Job A uses ONLY dedicated read-only Cloudflare credentials
     # (Account Settings:Read, Workers Scripts:Read, Workers KV Storage:Read, D1:Read) and cannot access staging write/encryption secrets.
     defaults:
@@ -106,8 +107,13 @@ jobs:
       incomplete_runs_count: ${{ steps.db_inspect.outputs.incomplete_runs_count }}
       existing_credentials_count: ${{ steps.db_inspect.outputs.existing_credentials_count }}
       encryption_key_present: ${{ steps.identity.outputs.encryption_key_present }}
+      baseline_kv_models_public_present: ${{ steps.identity.outputs.baseline_kv_models_public_present }}
+      baseline_kv_models_public_sha256: ${{ steps.identity.outputs.baseline_kv_models_public_sha256 }}
+      baseline_kv_models_public_expiration: ${{ steps.identity.outputs.baseline_kv_models_public_expiration }}
+      baseline_kv_models_public_metadata_sha256: ${{ steps.identity.outputs.baseline_kv_models_public_metadata_sha256 }}
       baseline_counts_json: ${{ steps.db_inspect.outputs.baseline_counts_json }}
       baseline_settings_json: ${{ steps.db_inspect.outputs.baseline_settings_json }}
+      baseline_routing_json: ${{ steps.db_inspect.outputs.baseline_routing_json }}
 
     steps:
       - name: Validate pinned SHA inputs fail-closed
@@ -180,11 +186,11 @@ jobs:
             exit 1
           fi
 
-          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
           echo "=== HARNESS DIFF SUMMARY (${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}) ==="
           echo "$CHANGED_RAW"
           node -e '
-            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
             if (lines.length === 0) {
               console.error("Empty harness diff.");
               process.exit(1);
@@ -196,12 +202,33 @@ jobs:
               p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
               (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
             for (const line of lines) {
-              const tabIdx = line.indexOf("\t");
-              const meta = line.slice(0, tabIdx).trim().split(/\s+/);
-              const filePath = line.slice(tabIdx + 1).trim();
-              const newMode = meta[1] || "";
-              if (newMode === "100755" || newMode === "120000") {
-                console.error("Disallowed executable/symlink mode in harness:", newMode, filePath);
+              const parts = line.split("\t");
+              if (parts.length !== 2) {
+                console.error("Malformed or multi-path rename/copy diff line:", line);
+                process.exit(1);
+              }
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) {
+                console.error("Malformed diff metadata:", line);
+                process.exit(1);
+              }
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) {
+                console.error("Unexpected diff metadata column count:", line);
+                process.exit(1);
+              }
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) {
+                console.error("Invalid mode or SHA in diff line:", line);
+                process.exit(1);
+              }
+              if (status !== "A" && status !== "M") {
+                console.error("Disallowed git change status in harness:", status, filePath);
+                process.exit(1);
+              }
+              if (dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000")) {
+                console.error("Disallowed file mode/transition in harness:", srcMode, "->", dstMode, filePath);
                 process.exit(1);
               }
               if (filePath.startsWith("backend/src/") || filePath.startsWith("backend/migrations/")) {
@@ -326,7 +353,143 @@ jobs:
             process.stdout.write(hasEnc ? "true" : "false");
           ' "$SEC_JSON")
           echo "encryption_key_present=$ENC_PRESENT" >> "$GITHUB_OUTPUT"
-          echo "preflight_ok=true" >> "$GITHUB_OUTPUT"
+
+          node -e '
+            const fs = require("node:fs");
+            const crypto = require("node:crypto");
+            const stableJson = (v) => {
+              if (v === null || v === undefined) return "null";
+              if (typeof v !== "object") return JSON.stringify(v);
+              if (Array.isArray(v)) return `[${v.map((x) => stableJson(x)).join(",")}]`;
+              const keys = Object.keys(v).sort();
+              return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(",")}}`;
+            };
+            (async () => {
+              const token = process.env.CLOUDFLARE_API_TOKEN;
+              const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+              const kvId = process.env.EXPECTED_KV_ID;
+              const outFile = process.env.GITHUB_OUTPUT;
+              const key = "models:public:v1";
+              const encoded = encodeURIComponent(key);
+              const nsBase = `https://api.cloudflare.com/client/v4/accounts/${accountId}/storage/kv/namespaces/${kvId}`;
+              const valRes = await fetch(`${nsBase}/values/${encoded}`, { headers: { authorization: `Bearer ${token}` } });
+              if (valRes.status === 404) {
+                fs.appendFileSync(
+                  outFile,
+                  [
+                    "baseline_kv_models_public_present=false",
+                    "baseline_kv_models_public_sha256=",
+                    "baseline_kv_models_public_expiration=",
+                    "baseline_kv_models_public_metadata_sha256=",
+                    "preflight_ok=true",
+                    "",
+                  ].join("\n"),
+                );
+                return;
+              }
+              if (valRes.status !== 200) {
+                console.error(`ERROR: Unexpected KV read status inspecting models:public:v1 baseline: HTTP ${valRes.status}`);
+                process.exit(1);
+              }
+              const bodyText = await valRes.text();
+              const valueSha256 = crypto.createHash("sha256").update(bodyText, "utf8").digest("hex");
+
+              let cursor = null;
+              let foundExactKey = false;
+              let paginationCompleted = false;
+              let metadata = null;
+              let expiration = null;
+              const seenCursors = new Set();
+              const maxPages = 20;
+              for (let page = 0; page < maxPages; page += 1) {
+                const listUrl = `${nsBase}/keys?prefix=${encoded}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+                const listRes = await fetch(listUrl, { headers: { authorization: `Bearer ${token}` } });
+                let listJson = null;
+                try {
+                  listJson = await listRes.json();
+                } catch {
+                  listJson = null;
+                }
+                if (listRes.status !== 200 || !listJson || typeof listJson !== "object" || Array.isArray(listJson) || listJson.success !== true || !Array.isArray(listJson.result)) {
+                  console.error(`KV_METADATA_READ_FAILED: Cloudflare KV keys listing failed reading metadata for "${key}" (HTTP ${listRes.status}).`);
+                  process.exit(1);
+                }
+                let nextCursor = null;
+                if (listJson.result_info !== undefined) {
+                  const info = listJson.result_info;
+                  if (!info || typeof info !== "object" || Array.isArray(info)) {
+                    console.error(`KV_METADATA_READ_FAILED: Malformed result_info in KV listing for "${key}".`);
+                    process.exit(1);
+                  }
+                  if (info.cursor !== undefined && info.cursor !== null) {
+                    if (typeof info.cursor !== "string") {
+                      console.error(`KV_METADATA_READ_FAILED: Non-string cursor in KV listing for "${key}".`);
+                      process.exit(1);
+                    }
+                    nextCursor = info.cursor.length > 0 ? info.cursor : null;
+                  }
+                }
+                let exact = null;
+                for (const item of listJson.result) {
+                  if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.name !== "string" || !item.name) {
+                    console.error(`KV_METADATA_READ_FAILED: Malformed entry in KV listing for "${key}".`);
+                    process.exit(1);
+                  }
+                  if (item.name === key && exact === null) exact = item;
+                }
+                if (exact) {
+                  if (exact.expiration !== undefined && exact.expiration !== null) {
+                    if (typeof exact.expiration !== "number" || !Number.isSafeInteger(exact.expiration) || exact.expiration < 0) {
+                      console.error(`KV_METADATA_INVALID: Invalid expiration on "${key}": ${String(exact.expiration)}`);
+                      process.exit(1);
+                    }
+                    expiration = exact.expiration;
+                  }
+                  if (exact.metadata !== undefined && exact.metadata !== null) {
+                    if (typeof exact.metadata !== "object" || Array.isArray(exact.metadata)) {
+                      console.error(`KV_METADATA_INVALID: Non-object metadata on "${key}".`);
+                      process.exit(1);
+                    }
+                    metadata = exact.metadata;
+                  }
+                  foundExactKey = true;
+                  paginationCompleted = true;
+                  break;
+                }
+                if (!nextCursor) {
+                  paginationCompleted = true;
+                  break;
+                }
+                if (seenCursors.has(nextCursor)) {
+                  console.error(`KV_METADATA_READ_FAILED: Duplicate cursor in KV listing for "${key}".`);
+                  process.exit(1);
+                }
+                seenCursors.add(nextCursor);
+                cursor = nextCursor;
+              }
+              if (!paginationCompleted || !foundExactKey) {
+                console.error(`KV_METADATA_READ_FAILED: Incomplete KV listing inspecting baseline "${key}" (paginationCompleted=${paginationCompleted}, foundExactKey=${foundExactKey}).`);
+                process.exit(1);
+              }
+              const metaSha256 = crypto.createHash("sha256").update(stableJson(metadata), "utf8").digest("hex");
+              const expOut = expiration === null ? "null" : String(expiration);
+              console.log(`VERIFIED_KV_BASELINE: key=${key} present=true valueSha256=${valueSha256} metadataSha256=${metaSha256} expiration=${expOut}`);
+              fs.appendFileSync(
+                outFile,
+                [
+                  "baseline_kv_models_public_present=true",
+                  `baseline_kv_models_public_sha256=${valueSha256}`,
+                  `baseline_kv_models_public_expiration=${expOut}`,
+                  `baseline_kv_models_public_metadata_sha256=${metaSha256}`,
+                  "preflight_ok=true",
+                  "",
+                ].join("\n"),
+              );
+            })().catch((err) => {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            });
+          '
 
       - name: Inspect D1 migrations, incomplete runs & snapshot table counts (read-only fail-closed)
         id: db_inspect
@@ -449,7 +612,11 @@ jobs:
               (SELECT COUNT(*) FROM alert_events) AS alert_events,
               (SELECT COUNT(*) FROM hosting_metrics) AS hosting_metrics,
               (SELECT COUNT(*) FROM d1_write_budget_daily) AS d1_write_budget_daily,
+              (SELECT COUNT(*) FROM d1_write_reservations) AS total_reservations,
               (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations,
+              (SELECT COUNT(*) FROM quota_snapshots) AS quota_snapshots,
+              (SELECT COUNT(*) FROM rate_limit_windows) AS rate_limit_windows,
+              (SELECT COUNT(*) FROM rotation_state) AS rotation_state,
               (SELECT COUNT(*) FROM settings) AS settings;")
           echo "$COUNTS_JSON"
           BASELINE_COUNTS_LINE=$(node -e '
@@ -483,7 +650,11 @@ jobs:
               "alert_events",
               "hosting_metrics",
               "d1_write_budget_daily",
+              "total_reservations",
               "active_reservations",
+              "quota_snapshots",
+              "rate_limit_windows",
+              "rotation_state",
               "settings",
             ];
             if (!row || typeof row !== "object" || Array.isArray(row)) {
@@ -564,6 +735,47 @@ jobs:
             echo "EOF_SETTINGS"
           } >> "$GITHUB_OUTPUT"
 
+          RAW_ROUTING_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT id, selection_strategy, free_only, auto_routing_enabled, max_total_attempts, max_per_provider_attempts, request_timeout_ms, cooldown_seconds, circuit_failure_threshold, circuit_window_seconds, circuit_cooldown_seconds, retry_policy_json, is_active FROM routing_policies ORDER BY id ASC;")
+          ROUTING_JSON=$(node -e '
+            let data;
+            try {
+              data = JSON.parse(process.argv[1]);
+            } catch (err) {
+              console.error("ERROR: Malformed JSON reading D1 routing_policies:", err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            }
+            if (!Array.isArray(data) || data.length !== 1) {
+              console.error("ERROR: Expected single D1 response batch for routing_policies.");
+              process.exit(1);
+            }
+            const batch = data[0];
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length === 0) {
+              console.error("ERROR: Uncertain or empty D1 query response reading routing_policies.");
+              process.exit(1);
+            }
+            const intCols = ["free_only","auto_routing_enabled","max_total_attempts","max_per_provider_attempts","request_timeout_ms","cooldown_seconds","circuit_failure_threshold","circuit_window_seconds","circuit_cooldown_seconds","is_active"];
+            for (const row of batch.results) {
+              if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.id !== "string" || !row.id.trim() || typeof row.selection_strategy !== "string" || typeof row.retry_policy_json !== "string") {
+                console.error("ERROR: Malformed routing_policies row:", JSON.stringify(row));
+                process.exit(1);
+              }
+              for (const col of intCols) {
+                if (typeof row[col] !== "number" || !Number.isSafeInteger(row[col]) || row[col] < 0) {
+                  console.error(`ERROR: Invalid integer column ${col} in routing_policies.`);
+                  process.exit(1);
+                }
+              }
+              JSON.parse(row.retry_policy_json);
+            }
+            process.stdout.write(JSON.stringify(batch.results));
+          ' "$RAW_ROUTING_JSON")
+          {
+            echo "baseline_routing_json<<EOF_ROUTING"
+            echo "$ROUTING_JSON"
+            echo "EOF_ROUTING"
+          } >> "$GITHUB_OUTPUT"
+
   job_b_deploy_staging:
     name: Job B — Isolated Staging Deploy & Zero-Race Key Gate (--env staging ONLY)
     needs: [job_a_read_only_preflight]
@@ -577,6 +789,7 @@ jobs:
       inputs.confirm_staging_write_freeze == 'YES_STAGING_EXCLUSIVE_FREEZE' &&
       inputs.approved_backend_sha == '05890f7f34627d567445b689896aa5eb5e1e4243'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -616,13 +829,9 @@ jobs:
           git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
           git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
           test -z "$(git -C harness status --porcelain --untracked-files=all)"
-          if [ -z "${{ inputs.mock_provider_base_url }}" ] || [[ "${{ inputs.mock_provider_base_url }}" != https://* ]]; then
-            echo "ERROR: mock_provider_base_url must be a valid https:// URL for full_staging_verify."
-            exit 1
-          fi
-          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
           node -e '
-            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
             const allowed = (p) =>
               p === ".github/workflows/phase1b-staging-verify.yml" ||
               p === "backend/tests/phase1b-staging-harness.test.ts" ||
@@ -631,11 +840,50 @@ jobs:
               (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
             if (lines.length === 0) process.exit(1);
             for (const line of lines) {
-              const tabIdx = line.indexOf("\t");
-              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
-              const filePath = line.slice(tabIdx + 1).trim();
-              if (mode === "100755" || mode === "120000" || !allowed(filePath)) {
-                console.error("Disallowed harness change:", mode, filePath);
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change in Job G:", status, srcMode, dstMode, filePath);
+                process.exit(1);
+              }
+            }
+          ' "$CHANGED_RAW"
+          if [ -z "${{ inputs.mock_provider_base_url }}" ] || [[ "${{ inputs.mock_provider_base_url }}" != https://* ]]; then
+            echo "ERROR: mock_provider_base_url must be a valid https:// URL for full_staging_verify."
+            exit 1
+          fi
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
+              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
+              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
+            if (lines.length === 0) process.exit(1);
+            for (const line of lines) {
+              const parts = line.split("\t");
+              if (parts.length !== 2) {
+                console.error("Malformed or multi-path rename/copy diff line:", line);
+                process.exit(1);
+              }
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change:", status, srcMode, dstMode, filePath);
                 process.exit(1);
               }
             }
@@ -673,6 +921,11 @@ jobs:
           if [ -n "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}" ]; then
             echo "::add-mask::${STAGING_CREDENTIAL_ENCRYPTION_KEY}"
           fi
+
+          # Step 0: Read-only KV expiration lifetime preflight BEFORE touching secrets or deploying.
+          KV_PREFLIGHT_KEY="models:public:v1" \
+          STAGING_HARNESS_JOB=kv-preflight \
+            node "${RUNNER_TEMP}/harness/cli.js"
 
           # Step 1: Immediately replace OWNER_ADMIN_TOKEN_HASH BEFORE rechecking credentials so no outside admin caller can insert credentials mid-flight.
           echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
@@ -724,8 +977,13 @@ jobs:
             --command "SELECT COUNT(*) AS credentials FROM credentials;")
           LIVE_CREDENTIALS_COUNT=$(node -e '
             const data = JSON.parse(process.argv[1]);
-            const row = data?.[0]?.results?.[0];
-            if (!row || typeof row.credentials !== "number" || !Number.isInteger(row.credentials)) {
+            const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
+              console.error("Uncertain live credential recheck batch in Job B.");
+              process.exit(1);
+            }
+            const row = batch.results[0];
+            if (!row || typeof row.credentials !== "number" || !Number.isSafeInteger(row.credentials) || row.credentials < 0) {
               console.error("Failed live credential recheck query in Job B.");
               process.exit(1);
             }
@@ -753,6 +1011,7 @@ jobs:
           KEY_ACTION=$(node -e 'process.stdout.write(JSON.parse(process.argv[1]).action);' "$DECISION_JSON")
 
           if [ "$KEY_ACTION" = "INITIALIZE_ONCE" ] || [ "$KEY_ACTION" = "ALIGN_ZERO_CREDS_ONCE" ]; then
+            test -n "${STAGING_CREDENTIAL_ENCRYPTION_KEY:-}"
             printf '%s' "$STAGING_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY --env staging
           elif [ "$KEY_ACTION" = "KEEP_EXISTING_KEY" ]; then
             echo "Preserving existing staging CREDENTIAL_ENCRYPTION_KEY untouched."
@@ -806,6 +1065,7 @@ jobs:
     name: Job C — Paced Phase 1B Admin API Verification
     needs: [job_a_read_only_preflight, job_b_deploy_staging]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -842,9 +1102,9 @@ jobs:
           git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
           git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
           test -z "$(git -C harness status --porcelain --untracked-files=all)"
-          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
           node -e '
-            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
             const allowed = (p) =>
               p === ".github/workflows/phase1b-staging-verify.yml" ||
               p === "backend/tests/phase1b-staging-harness.test.ts" ||
@@ -853,10 +1113,42 @@ jobs:
               (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
             if (lines.length === 0) process.exit(1);
             for (const line of lines) {
-              const tabIdx = line.indexOf("\t");
-              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
-              const filePath = line.slice(tabIdx + 1).trim();
-              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change in Job G:", status, srcMode, dstMode, filePath);
+                process.exit(1);
+              }
+            }
+          ' "$CHANGED_RAW"
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
+              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
+              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
+            if (lines.length === 0) process.exit(1);
+            for (const line of lines) {
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) process.exit(1);
             }
           ' "$CHANGED_RAW"
 
@@ -951,6 +1243,7 @@ jobs:
     name: Job D — HTTPS-443 Mock & Disposable Provider Keys Verification
     needs: [job_b_deploy_staging, job_c_admin_api_tests]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -988,9 +1281,9 @@ jobs:
           git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
           git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
           test -z "$(git -C harness status --porcelain --untracked-files=all)"
-          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
           node -e '
-            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
             const allowed = (p) =>
               p === ".github/workflows/phase1b-staging-verify.yml" ||
               p === "backend/tests/phase1b-staging-harness.test.ts" ||
@@ -999,10 +1292,42 @@ jobs:
               (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
             if (lines.length === 0) process.exit(1);
             for (const line of lines) {
-              const tabIdx = line.indexOf("\t");
-              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
-              const filePath = line.slice(tabIdx + 1).trim();
-              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change in Job G:", status, srcMode, dstMode, filePath);
+                process.exit(1);
+              }
+            }
+          ' "$CHANGED_RAW"
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
+              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
+              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
+            if (lines.length === 0) process.exit(1);
+            for (const line of lines) {
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) process.exit(1);
             }
           ' "$CHANGED_RAW"
 
@@ -1105,6 +1430,7 @@ jobs:
       inputs.confirm_isolated_staging_d1 == true &&
       inputs.confirm_staging_write_freeze == 'YES_STAGING_EXCLUSIVE_FREEZE'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -1142,9 +1468,9 @@ jobs:
           git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
           git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
           test -z "$(git -C harness status --porcelain --untracked-files=all)"
-          CHANGED_RAW=$(git -C harness diff --raw "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
           node -e '
-            const lines = (process.argv[1] || "").split(/\r?\n/).filter(Boolean);
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
             const allowed = (p) =>
               p === ".github/workflows/phase1b-staging-verify.yml" ||
               p === "backend/tests/phase1b-staging-harness.test.ts" ||
@@ -1153,10 +1479,42 @@ jobs:
               (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
             if (lines.length === 0) process.exit(1);
             for (const line of lines) {
-              const tabIdx = line.indexOf("\t");
-              const mode = line.slice(0, tabIdx).trim().split(/\s+/)[1] || "";
-              const filePath = line.slice(tabIdx + 1).trim();
-              if (mode === "100755" || mode === "120000" || !allowed(filePath)) process.exit(1);
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change in Job G:", status, srcMode, dstMode, filePath);
+                process.exit(1);
+              }
+            }
+          ' "$CHANGED_RAW"
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
+              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
+              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
+            if (lines.length === 0) process.exit(1);
+            for (const line of lines) {
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) process.exit(1);
             }
           ' "$CHANGED_RAW"
 
@@ -1262,6 +1620,7 @@ jobs:
       inputs.confirm_staging_deploy == 'CONFIRM_STAGING_ONLY' &&
       needs.job_b_deploy_staging.result != 'skipped'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -1271,6 +1630,15 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       BASELINE_COUNTS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_counts_json }}
       BASELINE_SETTINGS_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_settings_json }}
+      BASELINE_ROUTING_JSON: ${{ needs.job_a_read_only_preflight.outputs.baseline_routing_json }}
+      BASELINE_KV_MODELS_PUBLIC_PRESENT: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_present }}
+      BASELINE_KV_MODELS_PUBLIC_SHA256: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_sha256 }}
+      BASELINE_KV_MODELS_PUBLIC_EXPIRATION: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_expiration }}
+      BASELINE_KV_MODELS_PUBLIC_METADATA_SHA256: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_metadata_sha256 }}
+      UPSTREAM_JOB_B_RESULT: ${{ needs.job_b_deploy_staging.result }}
+      UPSTREAM_JOB_C_RESULT: ${{ needs.job_c_admin_api_tests.result }}
+      UPSTREAM_JOB_D_RESULT: ${{ needs.job_d_provider_tests.result }}
+      UPSTREAM_JOB_E_RESULT: ${{ needs.job_e_d1_budget_tests.result }}
 
     steps:
       - name: Checkout immutable backend runtime baseline (05890f7f)
@@ -1303,11 +1671,33 @@ jobs:
           fi
           echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
 
-          echo "=== POST-RUN INCOMPLETE JOURNAL & D1 CLEANLINESS CHECK ==="
+          echo "=== POST-RUN INCOMPLETE JOURNAL & D1 CLEANLINESS CHECK (FAIL-CLOSED) ==="
           INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
             --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress';")
           node -e '
-            const rows = JSON.parse(process.argv[1] || "[]")?.[0]?.results || [];
+            let data;
+            try {
+              data = JSON.parse(process.argv[1]);
+            } catch (err) {
+              console.error("PARITY_FAILED (incomplete_runs): Malformed JSON response:", err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            }
+            if (!Array.isArray(data) || data.length !== 1) {
+              console.error("PARITY_FAILED (incomplete_runs): Expected single D1 response batch.");
+              process.exit(1);
+            }
+            const batch = data[0];
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results)) {
+              console.error("PARITY_FAILED (incomplete_runs): Unsuccessful or missing D1 results batch.");
+              process.exit(1);
+            }
+            const rows = batch.results;
+            for (const row of rows) {
+              if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.id !== "string" || !row.id.trim() || typeof row.resource_id !== "string" || !row.resource_id.trim() || typeof row.created_at !== "number" || !Number.isSafeInteger(row.created_at) || row.created_at < 0) {
+                console.error("PARITY_FAILED (incomplete_runs): Malformed incomplete-run row:", JSON.stringify(row));
+                process.exit(1);
+              }
+            }
             if (rows.length > 0) {
               console.error("INCOMPLETE STAGING RUNS STILL IN PROGRESS (run owner-authorized Job G recovery):", JSON.stringify(rows));
               process.exit(1);
@@ -1326,30 +1716,81 @@ jobs:
               (SELECT COUNT(*) FROM usage_daily) AS usage_daily,
               (SELECT COUNT(*) FROM audit_events) AS audit_events,
               (SELECT COUNT(*) FROM alert_events) AS alert_events,
-              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations;")
+              (SELECT COUNT(*) FROM hosting_metrics) AS hosting_metrics,
+              (SELECT COUNT(*) FROM d1_write_budget_daily) AS d1_write_budget_daily,
+              (SELECT COUNT(*) FROM d1_write_reservations) AS total_reservations,
+              (SELECT COUNT(*) FROM d1_write_reservations WHERE status = 'active') AS active_reservations,
+              (SELECT COUNT(*) FROM quota_snapshots) AS quota_snapshots,
+              (SELECT COUNT(*) FROM rate_limit_windows) AS rate_limit_windows,
+              (SELECT COUNT(*) FROM rotation_state) AS rotation_state,
+              (SELECT COUNT(*) FROM settings) AS settings;")
           echo "$COUNTS_JSON"
 
-          CURRENT_SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
-            --command "SELECT key, value_json FROM settings ORDER BY key ASC;" | node -e '
-              const fs = require("fs");
-              const data = JSON.parse(fs.readFileSync(0, "utf8"));
-              const rows = data?.[0]?.results || [];
-              process.stdout.write(JSON.stringify(rows));
-            ')
+          RAW_SETTINGS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT key, value_json FROM settings ORDER BY key ASC;")
+
+          RAW_ROUTING_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT id, selection_strategy, free_only, auto_routing_enabled, max_total_attempts, max_per_provider_attempts, request_timeout_ms, cooldown_seconds, circuit_failure_threshold, circuit_window_seconds, circuit_cooldown_seconds, retry_policy_json, is_active FROM routing_policies ORDER BY id ASC;")
 
           node -e '
-            const baselineSettings = JSON.parse(process.env.BASELINE_SETTINGS_JSON || "[]");
-            const currentSettings = JSON.parse(process.argv[1] || "[]");
-            if (JSON.stringify(baselineSettings) !== JSON.stringify(currentSettings)) {
-              console.error("Staging settings drifted from Job A baseline!");
+            const parseBatchStrict = (raw, label) => {
+              let data;
+              try {
+                data = JSON.parse(raw);
+              } catch (err) {
+                console.error(`PARITY_FAILED (${label}): Malformed JSON:`, err instanceof Error ? err.message : String(err));
+                process.exit(1);
+              }
+              if (!Array.isArray(data) || data.length !== 1) {
+                console.error(`PARITY_FAILED (${label}): Expected single D1 batch.`);
+                process.exit(1);
+              }
+              const batch = data[0];
+              if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results)) {
+                console.error(`PARITY_FAILED (${label}): Query failed (success !== true) or missing results array.`);
+                process.exit(1);
+              }
+              return batch.results;
+            };
+
+            const baselineSettings = JSON.parse(process.env.BASELINE_SETTINGS_JSON || "");
+            const settingsRows = parseBatchStrict(process.argv[1], "settings");
+            const seenKeys = new Set();
+            for (const row of settingsRows) {
+              if (!row || typeof row !== "object" || Array.isArray(row) || typeof row.key !== "string" || !row.key.trim() || typeof row.value_json !== "string" || !row.value_json.trim()) {
+                console.error("PARITY_FAILED (settings): Malformed settings row:", JSON.stringify(row));
+                process.exit(1);
+              }
+              if (seenKeys.has(row.key)) {
+                console.error("PARITY_FAILED (settings): Duplicate settings key:", row.key);
+                process.exit(1);
+              }
+              seenKeys.add(row.key);
+              JSON.parse(row.value_json);
+            }
+            if (JSON.stringify(baselineSettings) !== JSON.stringify(settingsRows)) {
+              console.error(`PARITY_FAILED (settings): Staging settings drifted from Job A baseline (baseline=${baselineSettings.length}, current=${settingsRows.length}).`);
               process.exit(1);
             }
-            const baselineCounts = JSON.parse(process.env.BASELINE_COUNTS_JSON || "{}");
-            const counts = JSON.parse(process.argv[2] || "[]")?.[0]?.results?.[0];
-            if (!counts) {
-              console.error("Missing post-run D1 counts row.");
+
+            const baselineRouting = JSON.parse(process.env.BASELINE_ROUTING_JSON || "");
+            const routingRows = parseBatchStrict(process.argv[3], "routing_policies");
+            if (routingRows.length === 0) {
+              console.error("PARITY_FAILED (routing_policies): Missing routing_policies rows.");
               process.exit(1);
             }
+            if (JSON.stringify(baselineRouting) !== JSON.stringify(routingRows)) {
+              console.error("PARITY_FAILED (routing_policies): Staging routing_policies drifted from Job A baseline.");
+              process.exit(1);
+            }
+
+            const baselineCounts = JSON.parse(process.env.BASELINE_COUNTS_JSON || "");
+            const countRows = parseBatchStrict(process.argv[2], "table_counts");
+            if (countRows.length !== 1 || !countRows[0] || typeof countRows[0] !== "object" || Array.isArray(countRows[0])) {
+              console.error("PARITY_FAILED (table_counts): Expected single table-counts object row.");
+              process.exit(1);
+            }
+            const counts = countRows[0];
             for (const col of [
               "providers",
               "credentials",
@@ -1361,15 +1802,223 @@ jobs:
               "usage_daily",
               "audit_events",
               "alert_events",
+              "hosting_metrics",
+              "d1_write_budget_daily",
+              "total_reservations",
               "active_reservations",
+              "quota_snapshots",
+              "rate_limit_windows",
+              "rotation_state",
+              "settings",
             ]) {
-              if (Number(counts[col]) !== Number(baselineCounts[col])) {
-                console.error(`Table count parity mismatch for ${col}: baseline=${baselineCounts[col]} current=${counts[col]}`);
+              if (
+                !Object.prototype.hasOwnProperty.call(counts, col) ||
+                typeof counts[col] !== "number" ||
+                !Number.isSafeInteger(counts[col]) ||
+                counts[col] < 0
+              ) {
+                console.error(`PARITY_FAILED (table_counts): Invalid or missing count field "${col}":`, counts[col]);
+                process.exit(1);
+              }
+              if (counts[col] !== Number(baselineCounts[col])) {
+                console.error(`PARITY_FAILED (counts[${col}]): baseline=${baselineCounts[col]} current=${counts[col]}`);
                 process.exit(1);
               }
             }
-            console.log("POST-RUN CLEANLINESS & SETTINGS PARITY PASSED.");
-          ' "$CURRENT_SETTINGS_JSON" "$COUNTS_JSON"
+            console.log("POST-RUN CLEANLINESS, ROUTING & SETTINGS PARITY PASSED.");
+          ' "$RAW_SETTINGS_JSON" "$COUNTS_JSON" "$RAW_ROUTING_JSON"
+
+          INCOMPLETE_RUNS_JSON="$INCOMPLETE_JSON"
+          export INCOMPLETE_RUNS_JSON
+          INCOMPLETE_RUNS_COUNT="0"
+          export INCOMPLETE_RUNS_COUNT
+
+          node -e '
+            const crypto = require("node:crypto");
+            const stableJson = (v) => {
+              if (v === null || v === undefined) return "null";
+              if (typeof v !== "object") return JSON.stringify(v);
+              if (Array.isArray(v)) return `[${v.map((x) => stableJson(x)).join(",")}]`;
+              const keys = Object.keys(v).sort();
+              return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(v[k])}`).join(",")}}`;
+            };
+            const parseExp = (raw) => {
+              if (raw === null || raw === undefined) return null;
+              if (typeof raw === "number") return Number.isSafeInteger(raw) && raw >= 0 ? raw : "INVALID";
+              if (typeof raw === "string") {
+                const t = raw.trim();
+                if (t === "" || t.toLowerCase() === "null") return null;
+                if (!/^\d+$/.test(t)) return "INVALID";
+                const n = Number(t);
+                return Number.isSafeInteger(n) && n >= 0 ? n : "INVALID";
+              }
+              return "INVALID";
+            };
+            (async () => {
+              const incBatchData = JSON.parse(process.env.INCOMPLETE_RUNS_JSON || "");
+              const incBatch = Array.isArray(incBatchData) && incBatchData.length === 1 ? incBatchData[0] : null;
+              if (!incBatch || typeof incBatch !== "object" || Array.isArray(incBatch) || incBatch.success !== true || !Array.isArray(incBatch.results)) {
+                console.error("PARITY_FAILED (kv): Cannot independently verify INCOMPLETE_RUNS_COUNT.");
+                process.exit(1);
+              }
+              const incompleteRunsCount = incBatch.results.length;
+              if (!Number.isSafeInteger(incompleteRunsCount) || incompleteRunsCount !== Number(process.env.INCOMPLETE_RUNS_COUNT)) {
+                console.error("PARITY_FAILED (kv): INCOMPLETE_RUNS_COUNT mismatch.");
+                process.exit(1);
+              }
+
+              const baselinePresent = process.env.BASELINE_KV_MODELS_PUBLIC_PRESENT || "";
+              const baselineSha = (process.env.BASELINE_KV_MODELS_PUBLIC_SHA256 || "").trim().toLowerCase();
+              const baselineMetaSha = (process.env.BASELINE_KV_MODELS_PUBLIC_METADATA_SHA256 || "").trim().toLowerCase();
+              const baseExp = parseExp(process.env.BASELINE_KV_MODELS_PUBLIC_EXPIRATION);
+
+              const token = process.env.CLOUDFLARE_API_TOKEN;
+              const accountId = process.env.CLOUDFLARE_ACCOUNT_ID;
+              const kvId = process.env.EXPECTED_KV_ID;
+              const key = "models:public:v1";
+              const encoded = encodeURIComponent(key);
+              const nsBase = `https://api.cloudflare.com/client/v4/accounts/${accountId}/storage/kv/namespaces/${kvId}`;
+
+              const valRes = await fetch(`${nsBase}/values/${encoded}`, { headers: { authorization: `Bearer ${token}` } });
+
+              if (baselinePresent === "false") {
+                if (valRes.status !== 404) {
+                  console.error(`PARITY_FAILED (kv[models:public:v1]): Expected HTTP 404 (absent), got HTTP ${valRes.status}`);
+                  process.exit(1);
+                }
+                console.log("POST-RUN KV CLEANLINESS (models:public:v1 == absent) PASSED.");
+                return;
+              }
+              if (baselinePresent !== "true") {
+                console.error("PARITY_FAILED (kv[models:public:v1]): Missing BASELINE_KV_MODELS_PUBLIC_PRESENT input.");
+                process.exit(1);
+              }
+              if (!/^[0-9a-f]{64}$/.test(baselineSha) || !/^[0-9a-f]{64}$/.test(baselineMetaSha) || baseExp === "INVALID") {
+                console.error("PARITY_FAILED (kv[models:public:v1]): Missing or invalid KV baseline SHA/metadata/expiration inputs.");
+                process.exit(1);
+              }
+
+              if (valRes.status === 404) {
+                const nowSec = Math.floor(Date.now() / 1000);
+                const upstream = [
+                  { job: "job_b", result: process.env.UPSTREAM_JOB_B_RESULT || "" },
+                  { job: "job_c", result: process.env.UPSTREAM_JOB_C_RESULT || "" },
+                  { job: "job_d", result: process.env.UPSTREAM_JOB_D_RESULT || "" },
+                  { job: "job_e", result: process.env.UPSTREAM_JOB_E_RESULT || "" },
+                ];
+                const nonClean = upstream.filter((u) => u.result !== "success" && u.result !== "skipped");
+                if (baseExp !== null && nowSec >= baseExp && incompleteRunsCount === 0 && nonClean.length === 0) {
+                  console.log(`POST-RUN KV PARITY: EXPECTED_NATURAL_EXPIRATION (key="models:public:v1" baselineExpiration=${baseExp} <= nowSec=${nowSec}, incompleteRuns=0, upstreamCleanupCompleted=true).`);
+                  return;
+                }
+                console.error(`PARITY_FAILED (kv[models:public:v1] UNEXPECTED_DATA_LOSS): Pre-existing key missing (HTTP 404); baseExp=${String(baseExp)} nowSec=${nowSec} incompleteRuns=${incompleteRunsCount} nonClean=${JSON.stringify(nonClean)}.`);
+                process.exit(1);
+              }
+
+              if (valRes.status !== 200) {
+                console.error(`PARITY_FAILED (kv[models:public:v1]): Pre-existing key read failed (HTTP ${valRes.status}).`);
+                process.exit(1);
+              }
+
+              const bodyText = await valRes.text();
+              const postSha = crypto.createHash("sha256").update(bodyText, "utf8").digest("hex");
+
+              let cursor = null;
+              let foundExactKey = false;
+              let paginationCompleted = false;
+              let postMeta = null;
+              let postExp = null;
+              const seenCursors = new Set();
+              for (let page = 0; page < 20; page += 1) {
+                const listUrl = `${nsBase}/keys?prefix=${encoded}&limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+                const listRes = await fetch(listUrl, { headers: { authorization: `Bearer ${token}` } });
+                let listJson = null;
+                try {
+                  listJson = await listRes.json();
+                } catch {
+                  listJson = null;
+                }
+                if (listRes.status !== 200 || !listJson || typeof listJson !== "object" || Array.isArray(listJson) || listJson.success !== true || !Array.isArray(listJson.result)) {
+                  console.error(`PARITY_FAILED (KV_METADATA_READ_FAILED): KV keys listing failed (HTTP ${listRes.status}).`);
+                  process.exit(1);
+                }
+                let nextCursor = null;
+                if (listJson.result_info !== undefined) {
+                  const info = listJson.result_info;
+                  if (!info || typeof info !== "object" || Array.isArray(info)) {
+                    console.error("PARITY_FAILED (KV_METADATA_READ_FAILED): Malformed result_info.");
+                    process.exit(1);
+                  }
+                  if (info.cursor !== undefined && info.cursor !== null) {
+                    if (typeof info.cursor !== "string") {
+                      console.error("PARITY_FAILED (KV_METADATA_READ_FAILED): Non-string cursor.");
+                      process.exit(1);
+                    }
+                    nextCursor = info.cursor.length > 0 ? info.cursor : null;
+                  }
+                }
+                let exact = null;
+                for (const item of listJson.result) {
+                  if (!item || typeof item !== "object" || Array.isArray(item) || typeof item.name !== "string" || !item.name) {
+                    console.error("PARITY_FAILED (KV_METADATA_READ_FAILED): Malformed KV listing item.");
+                    process.exit(1);
+                  }
+                  if (item.name === key && exact === null) exact = item;
+                }
+                if (exact) {
+                  if (exact.expiration !== undefined && exact.expiration !== null) {
+                    if (typeof exact.expiration !== "number" || !Number.isSafeInteger(exact.expiration) || exact.expiration < 0) {
+                      console.error(`PARITY_FAILED (KV_METADATA_INVALID): Invalid expiration ${String(exact.expiration)}`);
+                      process.exit(1);
+                    }
+                    postExp = exact.expiration;
+                  }
+                  if (exact.metadata !== undefined && exact.metadata !== null) {
+                    if (typeof exact.metadata !== "object" || Array.isArray(exact.metadata)) {
+                      console.error("PARITY_FAILED (KV_METADATA_INVALID): Non-object metadata.");
+                      process.exit(1);
+                    }
+                    postMeta = exact.metadata;
+                  }
+                  foundExactKey = true;
+                  paginationCompleted = true;
+                  break;
+                }
+                if (!nextCursor) {
+                  paginationCompleted = true;
+                  break;
+                }
+                if (seenCursors.has(nextCursor)) {
+                  console.error("PARITY_FAILED (KV_METADATA_READ_FAILED): Duplicate cursor.");
+                  process.exit(1);
+                }
+                seenCursors.add(nextCursor);
+                cursor = nextCursor;
+              }
+              if (!paginationCompleted || !foundExactKey) {
+                console.error(`PARITY_FAILED (KV_METADATA_READ_FAILED): Incomplete KV listing for post-run parity check.`);
+                process.exit(1);
+              }
+
+              const postMetaSha = crypto.createHash("sha256").update(stableJson(postMeta), "utf8").digest("hex");
+              if (postSha !== baselineSha) {
+                console.error(`PARITY_FAILED (kv[models:public:v1]): Pre-existing KV value drifted (baseline_sha=${baselineSha}, current_sha=${postSha}).`);
+                process.exit(1);
+              }
+              if (postExp !== baseExp) {
+                console.error(`PARITY_FAILED (kv[models:public:v1]): Pre-existing KV expiration drifted (baseline_exp=${String(baseExp)}, current_exp=${String(postExp)}).`);
+                process.exit(1);
+              }
+              if (postMetaSha !== baselineMetaSha) {
+                console.error(`PARITY_FAILED (kv[models:public:v1]): Pre-existing KV metadata drifted (baseline_meta_sha=${baselineMetaSha}, current_meta_sha=${postMetaSha}).`);
+                process.exit(1);
+              }
+              console.log("POST-RUN KV VALUE, METADATA & EXPIRATION PRESERVATION PASSED.");
+            })().catch((err) => {
+              console.error(err instanceof Error ? err.message : String(err));
+              process.exit(1);
+            });
+          '
 
   job_g_recovery_cleanup:
     name: Job G — Owner-Authorized Abrupt Cancellation Evidence & Exact ID Recovery
@@ -1381,6 +2030,7 @@ jobs:
       inputs.confirm_recovery_cleanup == 'CONFIRM_RECOVERY_CLEANUP_ONLY' &&
       inputs.recovery_run_id != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment: staging
     defaults:
       run:
@@ -1417,6 +2067,32 @@ jobs:
           git -C harness merge-base --is-ancestor "$HARNESS_SHA" "origin/${EXPECTED_HARNESS_BRANCH}"
           git -C harness merge-base --is-ancestor "${EXPECTED_BACKEND_SHA}" "$HARNESS_SHA"
           test -z "$(git -C harness status --porcelain --untracked-files=all)"
+          CHANGED_RAW=$(git -C harness diff --raw --no-renames "${EXPECTED_BACKEND_SHA}..${HARNESS_SHA}")
+          node -e '
+            const lines = (process.argv[1] || "").split(/\r?\n/).filter((l) => l.length > 0);
+            const allowed = (p) =>
+              p === ".github/workflows/phase1b-staging-verify.yml" ||
+              p === "backend/tests/phase1b-staging-harness.test.ts" ||
+              p === "PHASE_1B_STAGING_HARNESS_IMPLEMENTATION_REPORT.md" ||
+              p === "PHASE_1B_STAGING_HARNESS_FINAL_CORRECTION_REPORT.md" ||
+              (p.startsWith("backend/scripts/phase1b-staging/") && p.endsWith(".ts") && !p.includes(".."));
+            if (lines.length === 0) process.exit(1);
+            for (const line of lines) {
+              const parts = line.split("\t");
+              if (parts.length !== 2) process.exit(1);
+              const metaRaw = parts[0].trim();
+              const filePath = parts[1].trim();
+              if (!metaRaw.startsWith(":") || !filePath) process.exit(1);
+              const tokens = metaRaw.slice(1).split(/\s+/);
+              if (tokens.length !== 5) process.exit(1);
+              const [srcMode, dstMode, srcSha, dstSha, status] = tokens;
+              if (!/^[0-7]{6}$/.test(srcMode) || !/^[0-7]{6}$/.test(dstMode) || !/^[0-9a-f]{7,64}$/i.test(srcSha) || !/^[0-9a-f]{7,64}$/i.test(dstSha)) process.exit(1);
+              if ((status !== "A" && status !== "M") || dstMode !== "100644" || (status === "M" && srcMode !== "100644") || (status === "A" && srcMode !== "000000") || !allowed(filePath)) {
+                console.error("Disallowed harness change in Job G:", status, srcMode, dstMode, filePath);
+                process.exit(1);
+              }
+            }
+          ' "$CHANGED_RAW"
 
       - name: Setup Node.js and pnpm
         uses: actions/setup-node@v4

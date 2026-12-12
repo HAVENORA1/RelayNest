@@ -1,6 +1,10 @@
 import {
   assert,
   CleanupTracker,
+  EXPECTED_STAGING_D1_NAME,
+  EXPECTED_STAGING_D1_UUID,
+  type KvCleanupAdapter,
+  type KvExpirationPreflightOptions,
   newProbeId,
   PacedAdminClient,
   sqlLit,
@@ -10,6 +14,9 @@ import {
 
 export interface JobCAdminOptions {
   enableAnalyticsRefreshTest?: boolean;
+  kv?: KvCleanupAdapter;
+  now?: () => number;
+  kvPreflight?: KvExpirationPreflightOptions;
 }
 
 export interface JobCResult {
@@ -22,13 +29,22 @@ export async function runJobCAdminTests(
   d1: D1Executor,
   options: JobCAdminOptions = {},
 ): Promise<JobCResult> {
-  const tracker = new CleanupTracker(client, d1, { jobName: 'c' });
+  const tracker = new CleanupTracker(client, d1, {
+    jobName: 'c',
+    kv: options.kv,
+    now: options.now,
+    kvPreflight: options.kvPreflight,
+  });
   tracker.markStart();
   const passed: string[] = [];
   let analyticsRefreshExecuted = false;
 
   try {
+    await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
+    await tracker.snapshotBaselineExternalState(['models:public:v1']);
     await verifyLiveStagingPreflightGate(client, d1);
+    await tracker.flushJournal();
+
     const settingsRes = await client.admin('GET', '/admin/v1/settings');
     assert(settingsRes.status === 200, `GET /settings expected 200, got ${settingsRes.status}`);
     const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
@@ -38,6 +54,8 @@ export async function runJobCAdminTests(
       ? (origSettings['security.provider_host_allowlist'] as string[])
       : [];
     if (origAllowlist.length > 0) {
+      tracker.markSettingsMutated();
+      await tracker.flushJournal();
       const alRes = await client.admin('PATCH', '/admin/v1/settings', {
         updates: {
           'security.provider_host_allowlist': Array.from(
@@ -89,6 +107,7 @@ export async function runJobCAdminTests(
 
     const ueIds = [newProbeId('ue1'), newProbeId('ue2'), newProbeId('ue3'), newProbeId('ue4')].sort();
     for (const ueid of ueIds) tracker.usageEventIds.add(ueid);
+    await tracker.flushJournal();
     await d1.execute(`
       INSERT INTO usage_events (
         id, request_id, attempt_no, client_id, provider_id, credential_id,
@@ -118,6 +137,7 @@ export async function runJobCAdminTests(
     // Gateway requests pagination + filters
     const reqIds = [newProbeId('rq1'), newProbeId('rq2'), newProbeId('rq3'), newProbeId('rq4')].sort();
     for (const rid of reqIds) tracker.requestIds.add(rid);
+    await tracker.flushJournal();
     await d1.execute(`
       INSERT INTO gateway_requests (
         id, client_id, model_requested, model_resolved, status,
@@ -151,6 +171,7 @@ export async function runJobCAdminTests(
     // Composite (created_at, id) pagination across usage_events and audit_events ties
     const audIds = [newProbeId('ad1'), newProbeId('ad2'), newProbeId('ad3')].sort();
     for (const aid of audIds) tracker.auditIds.add(aid);
+    await tracker.flushJournal();
     await d1.execute(`
       INSERT INTO audit_events (id, actor, action, resource_type, resource_id, safe_metadata_json, created_at)
       VALUES
@@ -195,9 +216,13 @@ export async function runJobCAdminTests(
     assert(!JSON.stringify(kDisable.json).includes('key_hash'), 'Key DTO leaked key_hash');
     assert((await client.gateway('GET', '/v1/models', keyData.key)).status === 401, 'Disabled key must fail /v1/models');
 
+    tracker.markKvMutatedInTest('models:public:v1', 'write_in_flight');
+    await tracker.flushJournal();
     const kEnable = await client.admin('PATCH', `/admin/v1/keys/${keyData.id}`, { enabled: true });
     assert(kEnable.status === 200, 'PATCH /keys/:id re-enable failed');
     assert((await client.gateway('GET', '/v1/models', keyData.key)).status === 200, 'Re-enabled non-revoked key failed /v1/models');
+    await tracker.recordPostMutationKvSnapshot('models:public:v1');
+    await tracker.flushJournal();
 
     const kRevoke = await client.admin('POST', `/admin/v1/keys/${keyData.id}/revoke`);
     assert(kRevoke.status === 200, 'Key revoke failed');
@@ -206,6 +231,8 @@ export async function runJobCAdminTests(
     passed.push('key_update_and_revoked_guard');
 
     // C5: Provider last_failure_at + POST /providers/:id/reset-health
+    tracker.markKvMutatedInTest('models:public:v1', 'invalidated');
+    await tracker.flushJournal();
     const pResetRes = await client.admin('POST', '/admin/v1/providers', {
       name: newProbeId('PrvReset'),
       base_url: 'https://api.example.com/v1',
@@ -278,12 +305,74 @@ export async function runJobCAdminTests(
 
     // C7: Hosting worker_subrequests_daily
     if (options.enableAnalyticsRefreshTest) {
+      const beforeRows = await d1.query<{ id: string }>(`SELECT id FROM hosting_metrics;`);
+      const beforeIdSet = new Set(beforeRows.map((r) => String(r.id)));
+      tracker.markHostingRefreshInFlight(beforeIdSet);
+      await tracker.flushJournal();
       const hRef = await client.admin('POST', '/admin/v1/hosting/refresh');
       assert(hRef.status === 200, 'POST /hosting/refresh failed');
+      const refData = (hRef.json?.data ?? {}) as {
+        refresh?: { updated?: boolean; reason?: string };
+        report?: Record<string, { value?: number | null; observed_at?: number | null }>;
+      };
+      const deltaRows = (
+        await d1.query<{
+          id: string;
+          metric_name: string;
+          metric_value: number | null;
+          status: string;
+          source: string;
+          coverage: string;
+          observed_at: number;
+        }>(`SELECT id, metric_name, metric_value, status, source, coverage, observed_at FROM hosting_metrics;`)
+      ).filter((r) => !beforeIdSet.has(String(r.id)));
+
+      if (refData.refresh?.updated === true) {
+        const expectedPairs: Array<[string, { value?: number | null; observed_at?: number | null } | undefined]> = [
+          ['worker_requests_daily', refData.report?.worker_requests],
+          ['worker_errors_daily', refData.report?.worker_errors],
+          ['worker_subrequests_daily', refData.report?.worker_subrequests_daily],
+          ['worker_cpu_p50_us', refData.report?.worker_cpu_p50_us],
+        ];
+        const expectedMetrics = expectedPairs.filter(
+          ([, env]) => env && typeof env.value === 'number' && typeof env.observed_at === 'number',
+        );
+        const matchedIds: string[] = [];
+        const matchedRowIds = new Set<string>();
+        for (const [metricName, env] of expectedMetrics) {
+          const candidates = deltaRows.filter(
+            (r) =>
+              r.metric_name === metricName &&
+              Number(r.metric_value) === Number(env!.value) &&
+              Number(r.observed_at) === Number(env!.observed_at) &&
+              r.status === 'cloudflare_reported' &&
+              r.source === 'cloudflare_api' &&
+              r.coverage === 'account_wide',
+          );
+          if (candidates.length !== 1) {
+            throw new Error(
+              `HOSTING_METRIC_OWNERSHIP_UNCERTAIN: Expected exactly 1 matching row for "${metricName}", found ${candidates.length} across ${deltaRows.length} delta rows; refusing uncertain cleanup.`,
+            );
+          }
+          const id = String(candidates[0]!.id);
+          matchedIds.push(id);
+          matchedRowIds.add(id);
+        }
+        const unattributed = deltaRows.filter((r) => !matchedRowIds.has(String(r.id)));
+        if (unattributed.length > 0) {
+          throw new Error(
+            `HOSTING_METRIC_OWNERSHIP_UNCERTAIN: Found ${unattributed.length} concurrent/unattributed hosting_metrics row(s) created during analytics refresh; failing closed without deleting uncertain records.`,
+          );
+        }
+        for (const id of matchedIds) tracker.hostingMetricIds.add(id);
+      }
+      tracker.clearHostingRefreshInFlight();
+      await tracker.flushJournal();
       analyticsRefreshExecuted = true;
     } else {
       const hmtId = newProbeId('hmt');
       tracker.hostingMetricIds.add(hmtId);
+      await tracker.flushJournal();
       await d1.execute(`
         INSERT INTO hosting_metrics (
           id, metric_name, metric_value, unit, status, source, coverage,

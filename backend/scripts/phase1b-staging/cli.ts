@@ -1,6 +1,11 @@
 import {
+  computeCanonicalKvMetadataSha256,
+  createCloudflareKvAdapter,
   createFetchHttpTransport,
   createWranglerD1Executor,
+  DEFAULT_KV_PIPELINE_MAX_DURATION_SECONDS,
+  evaluateKvExpirationPreflight,
+  EXPECTED_STAGING_KV_ID,
   getNodeProcess,
   PacedAdminClient,
   recoverIncompleteRun,
@@ -87,6 +92,47 @@ async function main(): Promise<void> {
       return;
     }
 
+    if (job === 'kv-preflight') {
+      const kvNamespaceId = proc.env.EXPECTED_KV_ID?.trim() || EXPECTED_STAGING_KV_ID;
+      const kv = createCloudflareKvAdapter({
+        accountId,
+        kvNamespaceId,
+        apiToken,
+      });
+      const key = proc.env.KV_PREFLIGHT_KEY?.trim() || 'models:public:v1';
+      const maxJobDurationSeconds = proc.env.KV_MAX_JOB_DURATION_SECONDS
+        ? Number(proc.env.KV_MAX_JOB_DURATION_SECONDS)
+        : DEFAULT_KV_PIPELINE_MAX_DURATION_SECONDS;
+      const snap = await kv.getSnapshot(key);
+      const decision = evaluateKvExpirationPreflight({
+        key,
+        exists: snap.exists,
+        expiration: snap.expiration,
+        maxJobDurationSeconds,
+      });
+      const metadataSha256 = snap.exists ? await computeCanonicalKvMetadataSha256(snap.metadata) : null;
+      console.log(
+        JSON.stringify({
+          key: decision.key,
+          exists: decision.exists,
+          valueSha256: snap.valueSha256,
+          metadataSha256,
+          expiration: decision.expiration,
+          nowSec: decision.nowSec,
+          remainingSeconds: decision.remainingSeconds,
+          minRequiredSeconds: decision.minRequiredSeconds,
+          sufficient: decision.sufficient,
+          reason: decision.reason,
+        }),
+      );
+      if (!decision.sufficient) {
+        throw new Error(
+          `KV_EXPIRATION_PREFLIGHT_FAILED: Pre-existing KV key "${key}" failed pipeline TTL preflight (${decision.reason}; remaining=${String(decision.remainingSeconds)}s < minRequired=${decision.minRequiredSeconds}s); aborting before any staging mutation.`,
+        );
+      }
+      return;
+    }
+
     const stagingUrl = requireEnv('STAGING_URL');
     const adminToken = requireEnv('EPHEM_ADMIN');
 
@@ -94,7 +140,10 @@ async function main(): Promise<void> {
       baseUrl: stagingUrl,
       adminToken,
       transport: createFetchHttpTransport(),
-      minIntervalMs: 2200,
+      minIntervalMs: 2600,
+      maxRetries: 3,
+      baseBackoffMs: 2500,
+      maxRetryDelayMs: 65_000,
       knownSecrets: secretsToMask,
     });
 
@@ -105,9 +154,17 @@ async function main(): Promise<void> {
       cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
     });
 
+    const kvNamespaceId = proc.env.EXPECTED_KV_ID?.trim() || EXPECTED_STAGING_KV_ID;
+    const kv = createCloudflareKvAdapter({
+      accountId,
+      kvNamespaceId,
+      apiToken,
+    });
+
     if (job === 'c') {
       const res = await runJobCAdminTests(client, d1, {
         enableAnalyticsRefreshTest: proc.env.ENABLE_ANALYTICS_REFRESH_TEST === 'true',
+        kv,
       });
       console.log(JSON.stringify({ job: 'c', status: 'PASS', ...res }));
     } else if (job === 'd') {
@@ -116,6 +173,7 @@ async function main(): Promise<void> {
       const res = await runJobDProviderTests(client, d1, {
         mockBaseUrl,
         disposableKeys: enableKeys ? readDisposableKeys() : undefined,
+        kv,
       });
       console.log(JSON.stringify({ job: 'd', status: 'PASS', ...res }));
     } else if (job === 'e') {
@@ -124,6 +182,7 @@ async function main(): Promise<void> {
       const res = await runJobED1BudgetTests(client, d1, {
         mockBaseUrl,
         isolatedStagingConfirmed,
+        kv,
       });
       console.log(JSON.stringify({ job: 'e', status: 'PASS', ...res }));
     } else if (job === 'recover') {
@@ -134,6 +193,7 @@ async function main(): Promise<void> {
       const res = await recoverIncompleteRun(client, d1, {
         targetRunId,
         ownerAuthorized,
+        kv,
         preserveEvidence: async (bundle) => {
           await writeEvidenceFile(evidencePath, bundle);
         },
