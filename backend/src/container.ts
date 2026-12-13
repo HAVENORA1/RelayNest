@@ -195,6 +195,7 @@ export function createContainer(
     encryption,
     audit,
     env,
+    settings,
   );
   const keys = new GatewayKeyService(keysRepo, audit);
   const backup = new BackupService(

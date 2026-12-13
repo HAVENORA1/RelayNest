@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/index';
 import { InMemoryIpLimiter } from '../src/services/rate-limit.service';
 import {
@@ -329,5 +329,145 @@ describe('Security, Cryptography, SSRF & Boundary Protections', () => {
       bundle.ctx,
     );
     expect(badFkDryRun.status).toBe(422);
+  });
+
+  it('enforces provider_host_allowlist SSRF guard in ModelService.testAvailability and audits schema_version=2 on backup export', async () => {
+    const bundle = await createTestEnv();
+    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(200) });
+
+    const pRes = await app.request(
+      '/admin/v1/providers',
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          name: 'OpenRouter Test',
+          base_url: 'https://openrouter.ai/api/v1',
+          adapter_type: 'openai_compatible',
+          auth_type: 'bearer',
+        }),
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(pRes.status).toBe(201);
+    const providerId = String(((await pRes.json()) as { data: { id: string } }).data.id);
+
+    const gRes = await app.request(
+      '/admin/v1/groups',
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          public_id: 'fast-test',
+          display_name: 'Fast Test',
+        }),
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(gRes.status).toBe(201);
+    const groupId = String(((await gRes.json()) as { data: { id: string } }).data.id);
+
+    const aRes = await app.request(
+      `/admin/v1/providers/${providerId}/accounts`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ label: 'Primary' }),
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(aRes.status).toBe(201);
+    const accountId = String(((await aRes.json()) as { data: { id: string } }).data.id);
+
+    const cRes = await app.request(
+      `/admin/v1/accounts/${accountId}/credentials`,
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ label: 'Key 1', secret: 'sk_test_secret_value_1' }),
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(cRes.status).toBe(201);
+
+    const mRes = await app.request(
+      '/admin/v1/models',
+      {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_ADMIN_TOKEN}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({
+          provider_id: providerId,
+          group_id: groupId,
+          upstream_model_id: 'gpt-4o-mini',
+          display_name: 'GPT-4o Mini',
+          cost_class: 'free',
+        }),
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(mRes.status).toBe(201);
+    const modelId = String(((await mRes.json()) as { data: { id: string } }).data.id);
+
+    // Restrict allowlist to a different host after provider creation so testAvailability must block
+    await bundle.db
+      .prepare("UPDATE settings SET value_json = '[\"api.groq.com\"]' WHERE key = 'security.provider_host_allowlist'")
+      .run();
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const testRes = await app.request(
+        `/admin/v1/models/${modelId}/test`,
+        {
+          method: 'POST',
+          headers: { authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+        },
+        bundle.env,
+        bundle.ctx,
+      );
+      expect(testRes.status).toBe(422);
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    // Export backup and confirm audit_events records schema_version=2 (matching exported.schema_version)
+    const expRes = await app.request(
+      '/admin/v1/backup/export',
+      {
+        method: 'GET',
+        headers: { authorization: `Bearer ${TEST_ADMIN_TOKEN}` },
+      },
+      bundle.env,
+      bundle.ctx,
+    );
+    expect(expRes.status).toBe(200);
+    const expBody = (await expRes.json()) as { data: { schema_version: number } };
+    expect(expBody.data.schema_version).toBe(2);
+
+    const auditRow = await bundle.db
+      .prepare("SELECT safe_metadata_json FROM audit_events WHERE action = 'backup.export' ORDER BY created_at DESC LIMIT 1")
+      .first<{ safe_metadata_json: string }>();
+    expect(auditRow).toBeTruthy();
+    expect(JSON.parse(auditRow!.safe_metadata_json)).toMatchObject({ schema_version: 2 });
   });
 });

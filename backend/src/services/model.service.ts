@@ -10,13 +10,16 @@ import { ProvidersRepository } from '../repositories/providers.repository';
 import { AccountsRepository } from '../repositories/accounts.repository';
 import { FallbackGroupsRepository } from '../repositories/fallback-groups.repository';
 import { CredentialsRepository } from '../repositories/credentials.repository';
+import { SettingsRepository } from '../repositories/settings.repository';
 import { EncryptionService } from './encryption.service';
 import { AuditService } from './audit.service';
+import { SettingsService } from './settings.service';
 import { checkModelSatisfiesGroupFloor, parseCapabilities } from './fallback-group.service';
 import { invalidatePublicModelsCache } from './cache';
 import { resolveAdapter } from '../adapters';
 import { GenericHttpMappingSchema, parseStrictBody } from '../schemas/admin.schema';
 import { RelayNestError } from '../utils/errors';
+import { validateProviderUrl } from '../utils/ssrf';
 import { nowMs } from '../utils/time';
 
 export interface ModelDto {
@@ -71,6 +74,7 @@ export class ModelService {
     private readonly encryptionService: EncryptionService,
     private readonly auditService: AuditService,
     private readonly env: Env,
+    private readonly settingsService: SettingsService = new SettingsService(new SettingsRepository(env.DB)),
   ) {}
 
   async list(filters?: { providerId?: string; groupId?: string }): Promise<ModelDto[]> {
@@ -488,6 +492,12 @@ export class ModelService {
         retryable: false,
       });
     }
+
+    const hostAllowlist = await this.settingsService.getStringArray('security.provider_host_allowlist');
+    validateProviderUrl(provider.base_url, {
+      environment: this.env.ENVIRONMENT,
+      hostAllowlist,
+    });
 
     const adapter = resolveAdapter(provider.adapter_type, provider.base_url, provider.name);
     if (!adapter.listRemoteModels) {
