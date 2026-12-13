@@ -1,9 +1,14 @@
 import {
   assert,
   CleanupTracker,
+  EXPECTED_STAGING_D1_NAME,
+  EXPECTED_STAGING_D1_UUID,
+  type KvCleanupAdapter,
+  type KvExpirationPreflightOptions,
   newProbeId,
   PacedAdminClient,
   verifyLiveStagingPreflightGate,
+  waitForBackgroundWritesSettled,
   type D1Executor,
 } from './common.js';
 
@@ -19,6 +24,10 @@ export interface JobDProviderOptions {
   mockBaseUrl: string;
   disposableKeys?: Partial<Record<DisposableProviderName, DisposableProviderConfig>>;
   allowInsecureLocalMockForUnitTest?: boolean;
+  kv?: KvCleanupAdapter;
+  sleepFn?: (ms: number) => Promise<void>;
+  now?: () => number;
+  kvPreflight?: KvExpirationPreflightOptions;
 }
 
 export interface JobDResult {
@@ -43,7 +52,12 @@ export async function runJobDProviderTests(
   d1: D1Executor,
   options: JobDProviderOptions,
 ): Promise<JobDResult> {
-  const tracker = new CleanupTracker(client, d1, { jobName: 'd' });
+  const tracker = new CleanupTracker(client, d1, {
+    jobName: 'd',
+    kv: options.kv,
+    now: options.now,
+    kvPreflight: options.kvPreflight,
+  });
   tracker.markStart();
   const mockPassed: string[] = [];
   const disposableProviders: Record<string, 'PASS' | 'SKIPPED'> = {
@@ -59,13 +73,16 @@ export async function runJobDProviderTests(
   const mockHost = mockOrigin.hostname.toLowerCase();
 
   try {
+    await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
+    await tracker.snapshotBaselineExternalState(['models:public:v1']);
     await verifyLiveStagingPreflightGate(client, d1);
+    tracker.markKvMutatedInTest('models:public:v1', 'invalidated');
+    await tracker.flushJournal();
 
-    const [settingsRes, routingRes] = await Promise.all([
-      client.admin('GET', '/admin/v1/settings'),
-      client.admin('GET', '/admin/v1/routing'),
-    ]);
+    // Paced sequential calls respect staging edge RATE_LIMITER (5 req / 10s)
+    const settingsRes = await client.admin('GET', '/admin/v1/settings');
     assert(settingsRes.status === 200, `GET /settings failed: ${settingsRes.status}`);
+    const routingRes = await client.admin('GET', '/admin/v1/routing');
     assert(routingRes.status === 200, `GET /routing failed: ${routingRes.status}`);
 
     const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
@@ -88,6 +105,8 @@ export async function runJobDProviderTests(
       ]),
     );
     if (origAllowlist.length > 0) {
+      tracker.markSettingsMutated();
+      await tracker.flushJournal();
       const alRes = await client.admin('PATCH', '/admin/v1/settings', {
         updates: { 'security.provider_host_allowlist': tempAllowlist },
       });
@@ -115,6 +134,7 @@ export async function runJobDProviderTests(
       assert(pRes.status === 201, `Create provider ${params.name} failed: ${pRes.status}`);
       const provId = String((pRes.json?.data as Record<string, unknown>).id);
       tracker.providerIds.add(provId);
+      await tracker.flushJournal();
 
       const cRes = await client.admin('POST', `/admin/v1/providers/${provId}/credentials`, {
         label: `${params.name}-cred`,
@@ -227,6 +247,8 @@ export async function runJobDProviderTests(
     });
 
     // Circuit Breaker + Fallback + SSE end-to-end via mock
+    tracker.markRoutingMutated();
+    await tracker.flushJournal();
     const rPatch = await client.admin('PATCH', '/admin/v1/routing', {
       free_only: false,
       circuit_failure_threshold: 2,
@@ -258,6 +280,7 @@ export async function runJobDProviderTests(
     assert(gRes.status === 201, `Create group failed: ${gRes.status}`);
     const grp = gRes.json?.data as { id: string; public_id: string };
     tracker.groupIds.add(grp.id);
+    await tracker.flushJournal();
 
     for (const [provId, upModel] of [
       [p1.provId, 'mock-fail'],
@@ -273,12 +296,14 @@ export async function runJobDProviderTests(
       });
       assert(mRes.status === 201, `Create model ${upModel} failed: ${mRes.status}`);
       tracker.modelIds.add(String((mRes.json?.data as Record<string, unknown>).id));
+      await tracker.flushJournal();
     }
 
     const kRes = await client.admin('POST', '/admin/v1/keys', { label: newProbeId('mock-gw') });
     assert(kRes.status === 201, 'Create mock gateway key failed');
     const gwKey = kRes.json?.data as { id: string; key: string };
     tracker.keyIds.add(gwKey.id);
+    client.registerSecret(gwKey.key);
     await tracker.flushJournal();
 
     // 2 gateway calls trigger P1 circuit opening (threshold=2) while succeeding via P2 fallback
@@ -314,6 +339,16 @@ export async function runJobDProviderTests(
     });
     assert(sseRes.status === 200, `Mock SSE failed: ${sseRes.status}`);
     assert(sseRes.text.includes('data: [DONE]'), 'Mock SSE response missing [DONE]');
+    const sseReqId = sseRes.headers.get('x-request-id') ?? '';
+    assert(sseReqId.length > 0, 'Missing x-request-id on Job D mock_sse_stream');
+    tracker.requestIds.add(sseReqId);
+    await tracker.flushJournal();
+    await waitForBackgroundWritesSettled(d1, {
+      requestId: sseReqId,
+      expectUsageEvent: true,
+      expectReservationReconciled: false,
+      sleepFn: options.sleepFn,
+    });
     mockPassed.push('mock_sse_stream');
 
     // Part 2: Optional Disposable Free-Tier Provider API Keys
@@ -371,6 +406,7 @@ export async function runJobDProviderTests(
         assert(dispGrp.status === 201, `Disposable group ${name} failed`);
         const dGrpData = dispGrp.json?.data as { id: string; public_id: string };
         tracker.groupIds.add(dGrpData.id);
+        await tracker.flushJournal();
 
         const dispModel = await client.admin('POST', '/admin/v1/models', {
           provider_id: created.provId,
@@ -382,6 +418,7 @@ export async function runJobDProviderTests(
         });
         assert(dispModel.status === 201, `Disposable model ${name} failed`);
         tracker.modelIds.add(String((dispModel.json?.data as Record<string, unknown>).id));
+        await tracker.flushJournal();
 
         const dispChat = await client.gateway('POST', '/v1/chat/completions', gwKey.key, {
           model: dGrpData.public_id,
@@ -390,6 +427,11 @@ export async function runJobDProviderTests(
           stream: false,
         });
         assert(dispChat.status === 200, `Disposable ${name} chat failed: ${dispChat.status}`);
+        const dispReqId = dispChat.headers.get('x-request-id') ?? '';
+        if (dispReqId) {
+          tracker.requestIds.add(dispReqId);
+          await tracker.flushJournal();
+        }
         disposableProviders[name] = 'PASS';
       }
     }
