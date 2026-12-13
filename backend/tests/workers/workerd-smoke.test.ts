@@ -301,7 +301,7 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
     const schemaVer = await env.DB.prepare(
       "SELECT value_json FROM settings WHERE key = 'backup.schema_version'",
     ).first<{ value_json: string }>();
-    expect(schemaVer?.value_json).toBe('"2"');
+    expect(JSON.parse(schemaVer!.value_json)).toBe(2);
 
     // 2. Verify half-open probe lease exclusivity, lease expiry recovery & token fencing inside workerd
     const now = Date.now();
@@ -343,14 +343,18 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
     expect(validRelease).toBe(true);
 
     // 3. Verify HTTP Account CRUD, guarded delete, /v1/models & Backup v2 via SELF.fetch
-    const adminHeaders = {
+    // Note: RATE_LIMITER binding in vitest.workers.config.ts is { limit: 2, period: 60 },
+    // so rotate synthetic cf-connecting-ip per call to avoid tripping the pre-auth limit.
+    let adminCallSeq = 10;
+    const makeAdminHeaders = (withJson = true) => ({
       authorization: 'Bearer rna_test_workerd_admin_000000000000',
-      'content-type': 'application/json',
-    };
+      'cf-connecting-ip': `198.51.100.${adminCallSeq++}`,
+      ...(withJson ? { 'content-type': 'application/json' } : {}),
+    });
 
     const acctRes = await SELF.fetch('https://relaynest.test/admin/v1/providers/prov_wk_acct/accounts', {
       method: 'POST',
-      headers: adminHeaders,
+      headers: makeAdminHeaders(),
       body: JSON.stringify({ label: 'HTTP Workerd Account', priority: 5 }),
     });
     expect(acctRes.status).toBe(201);
@@ -359,7 +363,7 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
 
     const credRes = await SELF.fetch(`https://relaynest.test/admin/v1/accounts/${httpAcctId}/credentials`, {
       method: 'POST',
-      headers: adminHeaders,
+      headers: makeAdminHeaders(),
       body: JSON.stringify({ label: 'wk-key', secret: 'sk_workerd_secret_1' }),
     });
     expect(credRes.status).toBe(201);
@@ -368,7 +372,7 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
 
     const grpRes = await SELF.fetch('https://relaynest.test/admin/v1/groups', {
       method: 'POST',
-      headers: adminHeaders,
+      headers: makeAdminHeaders(),
       body: JSON.stringify({ public_id: 'wk-free-group', display_name: 'Workerd Group' }),
     });
     expect(grpRes.status).toBe(201);
@@ -376,7 +380,7 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
 
     const modelRes = await SELF.fetch('https://relaynest.test/admin/v1/models', {
       method: 'POST',
-      headers: adminHeaders,
+      headers: makeAdminHeaders(),
       body: JSON.stringify({
         provider_id: 'prov_wk_acct',
         group_id: grpId,
@@ -390,16 +394,16 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
     });
     expect(modelRes.status).toBe(201);
 
-    // Cross-provider trigger check & last-eligible-account trigger check in real workerd SQLite
+    // Guarded delete conflict check in real workerd SQLite
     const badDel = await SELF.fetch(`https://relaynest.test/admin/v1/accounts/${httpAcctId}`, {
       method: 'DELETE',
-      headers: { authorization: 'Bearer rna_test_workerd_admin_000000000000' },
+      headers: makeAdminHeaders(false),
     });
     expect(badDel.status).toBe(409);
 
     const keyRes = await SELF.fetch('https://relaynest.test/admin/v1/keys', {
       method: 'POST',
-      headers: adminHeaders,
+      headers: makeAdminHeaders(),
       body: JSON.stringify({ label: 'wk-client' }),
     });
     expect(keyRes.status).toBe(201);
@@ -413,7 +417,7 @@ describe('Cloudflare Workers (workerd) Runtime Verification', () => {
     expect(v1ModelsJson.data.some((m) => m.id === 'wk-free-group')).toBe(true);
 
     const exportRes = await SELF.fetch('https://relaynest.test/admin/v1/backup/export', {
-      headers: { authorization: 'Bearer rna_test_workerd_admin_000000000000' },
+      headers: makeAdminHeaders(false),
     });
     expect(exportRes.status).toBe(200);
     const exportJson = (await exportRes.json()) as {

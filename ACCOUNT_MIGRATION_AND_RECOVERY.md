@@ -20,7 +20,7 @@
 5. **Usage, Quotas & Routing Policies:**
    - Adds nullable `account_id` to `usage_events` and `quota_snapshots`.
    - Rebuilds `usage_daily` with `account_bucket TEXT NOT NULL DEFAULT '__legacy_unknown__'` in primary key `(date, provider_id, account_bucket, credential_id)` so historical pre-`0005` buckets stay distinct from post-`0005` Account buckets across mid-day credential reassignments.
-   - Rebuilds `routing_policies` with `max_per_provider_attempts` (`1..5`) and updates `backup.schema_version` setting to `"2"`.
+   - Rebuilds `routing_policies` with `max_per_provider_attempts` (`1..5`) and updates `backup.schema_version` setting to `2`.
 
 ---
 

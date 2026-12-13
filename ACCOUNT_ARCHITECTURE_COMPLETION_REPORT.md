@@ -40,7 +40,7 @@ Executed at Stage 4 commit `2351a5bf674cdfc7c80e6d405329f3de910f3b8e`:
 - Local `@cloudflare/vitest-pool-workers` (`workerd`) cannot run natively on Android ARM64 Termux.
 - Expanded `backend/tests/workers/workerd-smoke.test.ts` adds end-to-end Miniflare/`workerd` verification for:
   - Idempotent repeated `applyD1Migrations` with `0005_accounts.sql`
-  - `accounts`, `model_account_eligibility`, `d1_write_budget_daily`, and `backup.schema_version = "2"`
+  - `accounts`, `model_account_eligibility`, `d1_write_budget_daily`, and `backup.schema_version = 2`
   - Real `workerd` SQLite `AccountsRepository.tryAcquireHalfOpenProbe`, lease expiry takeover, stale token rejection, and lease release
   - `SELF.fetch` HTTP verification of `/admin/v1/providers/:id/accounts`, `/admin/v1/accounts/:id/credentials`, `selected_accounts` model eligibility, guarded `409` delete, `GET /v1/models`, and `GET /admin/v1/backup/export` (`schema_version: 2`, `credential_restore_supported: false`)
 - **Linux CI Execution Status:** *Pending Stage 5 push to `feat/account-architecture` and `.github/workflows/backend-ci.yml` completion; exact Run ID and pass/fail counts will be recorded here once CI finishes.*
