@@ -117,7 +117,7 @@ export class ProvidersRepository {
       .run();
   }
 
-  async recordFailureAtomic(
+  prepareRecordFailureAtomicStatement(
     id: string,
     input: {
       now: number;
@@ -127,16 +127,11 @@ export class ProvidersRepository {
       maxCircuitCooldownMs: number;
       errorCode: string;
     },
-  ): Promise<{
-    consecutive_failures: number;
-    circuit_open_until: number | null;
-    health_status: HealthStatus;
-    opened_circuit: boolean;
-  } | null> {
+  ): D1PreparedStatement {
     const doubleDuration = Math.min(input.maxCircuitCooldownMs, input.circuitCooldownMs * 2);
     const baseDuration = Math.min(input.maxCircuitCooldownMs, input.circuitCooldownMs);
 
-    const row = await this.db
+    return this.db
       .prepare(
         `UPDATE providers
          SET
@@ -182,12 +177,30 @@ export class ProvidersRepository {
         input.windowMs,
         input.threshold,
         id,
-      )
-      .first<{
-        consecutive_failures: number;
-        circuit_open_until: number | null;
-        health_status: HealthStatus;
-      }>();
+      );
+  }
+
+  async recordFailureAtomic(
+    id: string,
+    input: {
+      now: number;
+      windowMs: number;
+      threshold: number;
+      circuitCooldownMs: number;
+      maxCircuitCooldownMs: number;
+      errorCode: string;
+    },
+  ): Promise<{
+    consecutive_failures: number;
+    circuit_open_until: number | null;
+    health_status: HealthStatus;
+    opened_circuit: boolean;
+  } | null> {
+    const row = await this.prepareRecordFailureAtomicStatement(id, input).first<{
+      consecutive_failures: number;
+      circuit_open_until: number | null;
+      health_status: HealthStatus;
+    }>();
 
     if (!row) return null;
     return {
@@ -198,8 +211,30 @@ export class ProvidersRepository {
     };
   }
 
-  async resetHealthOnSuccess(id: string, now: number): Promise<void> {
-    await this.db
+  prepareResetHealthOnSuccessStatement(
+    id: string,
+    now: number,
+    requireAccountProbe?: { accountId: string; probeToken: string },
+  ): D1PreparedStatement {
+    if (requireAccountProbe) {
+      return this.db
+        .prepare(
+          `UPDATE providers SET
+            health_status = 'healthy',
+            consecutive_failures = 0,
+            circuit_open_until = NULL,
+            last_error_code = NULL,
+            last_failure_at = NULL,
+            updated_at = ?
+          WHERE id = ?
+            AND EXISTS (
+              SELECT 1 FROM accounts a
+              WHERE a.id = ? AND a.half_open_probe_token = ?
+            )`,
+        )
+        .bind(now, id, requireAccountProbe.accountId, requireAccountProbe.probeToken);
+    }
+    return this.db
       .prepare(
         `UPDATE providers SET
           health_status = 'healthy',
@@ -210,8 +245,11 @@ export class ProvidersRepository {
           updated_at = ?
         WHERE id = ?`,
       )
-      .bind(now, id)
-      .run();
+      .bind(now, id);
+  }
+
+  async resetHealthOnSuccess(id: string, now: number): Promise<void> {
+    await this.prepareResetHealthOnSuccessStatement(id, now).run();
   }
 
   async resetHealthManual(id: string, now: number): Promise<void> {
@@ -282,12 +320,92 @@ export class ProvidersRepository {
   async deleteWithChildren(id: string): Promise<boolean> {
     const existing = await this.findById(id);
     if (!existing) return false;
+    // Order: models (cascades model_account_eligibility after model disappears)
+    // -> credentials (satisfies ON DELETE RESTRICT on accounts)
+    // -> accounts -> providers.
     await this.db.batch([
       this.db.prepare('DELETE FROM models WHERE provider_id = ?').bind(id),
       this.db.prepare('DELETE FROM credentials WHERE provider_id = ?').bind(id),
+      this.db.prepare('DELETE FROM accounts WHERE provider_id = ?').bind(id),
       this.db.prepare('DELETE FROM providers WHERE id = ?').bind(id),
     ]);
     return true;
+  }
+
+  prepareOpenCircuitOnAllAccountsOutageStatement(
+    providerId: string,
+    input: {
+      now: number;
+      fallbackCircuitOpenUntil: number;
+      openAccountCount: number;
+      errorCode: string;
+      requireZeroIntactSiblings?: boolean;
+    },
+  ): D1PreparedStatement {
+    const intactClause = input.requireZeroIntactSiblings
+      ? ` AND NOT EXISTS (
+            SELECT 1 FROM accounts a
+            WHERE a.provider_id = providers.id
+              AND a.enabled = 1
+              AND a.health_status != 'invalid'
+              AND EXISTS (
+                SELECT 1 FROM credentials c
+                WHERE c.account_id = a.id
+                  AND c.enabled = 1
+                  AND c.health_status != 'invalid'
+              )
+              AND (a.circuit_open_until IS NULL OR a.circuit_open_until <= ?)
+          )`
+      : '';
+    const params: unknown[] = [
+      input.openAccountCount,
+      input.now,
+      input.errorCode,
+      providerId,
+      input.now,
+      input.fallbackCircuitOpenUntil,
+      input.now,
+      providerId,
+    ];
+    if (input.requireZeroIntactSiblings) {
+      params.push(input.now);
+    }
+    return this.db
+      .prepare(
+        `UPDATE providers
+         SET health_status = 'cooldown',
+             consecutive_failures = ?,
+             last_failure_at = ?,
+             last_error_code = ?,
+             circuit_open_until = COALESCE(
+               (SELECT MIN(circuit_open_until)
+                FROM accounts
+                WHERE provider_id = ?
+                  AND enabled = 1
+                  AND health_status != 'invalid'
+                  AND circuit_open_until > ?),
+               ?
+             ),
+             updated_at = ?
+         WHERE id = ?${intactClause}`,
+      )
+      .bind(...params);
+  }
+
+  async openCircuitOnAllAccountsOutage(
+    providerId: string,
+    input: {
+      now: number;
+      fallbackCircuitOpenUntil: number;
+      openAccountCount: number;
+      errorCode: string;
+    },
+  ): Promise<boolean> {
+    const res = await this.prepareOpenCircuitOnAllAccountsOutageStatement(providerId, {
+      ...input,
+      requireZeroIntactSiblings: true,
+    }).run();
+    return (res.meta.changes ?? 0) > 0;
   }
 
   async getCounts(): Promise<{

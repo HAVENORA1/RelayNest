@@ -245,6 +245,7 @@ export class WriteBudgetService {
         isStreaming: input.isStreaming,
         streamMaxDurationMs: input.streamMaxDurationMs,
         heartbeatIntervalMs,
+        accountsSchemaActive: true,
       });
 
       const initialLeaseMs = input.isStreaming
@@ -678,8 +679,11 @@ export class WriteBudgetService {
     const now = options?.now ?? nowMs();
 
     try {
-      const currentRow = await this.budgetRepo.getReservationById(handle.reservationId);
-      const trackedHeartbeats = currentRow?.heartbeats_writes ?? 0;
+      // Non-streaming reservations never run lease heartbeats, so heartbeats_writes is guaranteed 0;
+      // reconcileReservation() still gates atomically on status='active'.
+      const trackedHeartbeats = handle.isStreaming
+        ? ((await this.budgetRepo.getReservationById(handle.reservationId))?.heartbeats_writes ?? 0)
+        : 0;
 
       const execDiff = trackedDb.diffSince(handle.baselineSnapshot);
       const failureSafetyMargin =
@@ -737,7 +741,7 @@ export class WriteBudgetService {
         const reserveAndRl = 5 + 6;
         const attemptUpper =
           evidence.usageEventsCount > 0
-            ? evidence.usageEventsCount * 21 + (evidence.hasGatewayRequest ? 20 : 10)
+            ? evidence.usageEventsCount * 27 + (evidence.hasGatewayRequest ? 22 : 10)
             : 10; // partial attempt headroom prior to usage_events insert
         const computedSettled =
           reserveAndRl + r.heartbeats_writes + attemptUpper + RECOVERY_PHYSICAL_WRITE_COST;
@@ -797,10 +801,10 @@ export class WriteBudgetService {
   }
 
   private async computeLegacySeedFloor(now: number, utcDate: string): Promise<number> {
-    const [gw, att] = await Promise.all([
-      this.usageRepo.getTodayGatewaySummary(dayWindowStart(now)),
-      this.usageRepo.getTodayAttemptSummary(utcDate),
-    ]);
+    const { gateway: gw, attempts: att } = await this.usageRepo.getTodayGatewayAndAttemptSummary(
+      dayWindowStart(now),
+      utcDate,
+    );
     // Conservative physical floor across pre-existing rows of the same UTC day
     return gw.gatewayRequests * 6 + att.attempts * 9;
   }

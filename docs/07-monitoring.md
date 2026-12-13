@@ -40,16 +40,18 @@ Per **accepted gateway request** (`gateway_requests`):
 
 Per gateway attempt (`usage_events`):
 
-- `request_id`, `attempt_no`, RelayNest key (`client_id`), provider, credential, fallback group, upstream model
+- `request_id`, `attempt_no`, RelayNest key (`client_id`), provider, nullable `account_id` (attributed when executed via an Account; NULL for pre-`0005` legacy events), credential, fallback group, upstream model
 - HTTP status, normalized error code, retryable flag
 - Timed-out / network / rate-limited outcomes
 - Input/output/total tokens + `token_source` (`provider_reported`, `estimated`, `unavailable`)
 - `duration_ms`, created timestamp
 
-Per day/provider/credential (`usage_daily`):
+Per day/provider/account/credential (`usage_daily`):
 
+- Keyed by `(date, provider_id, account_bucket, credential_id)` where `account_bucket = COALESCE(account_id, '__legacy_unknown__')` plus nullable `account_id`, preserving pre-`0005` historical rows cleanly alongside Account-attributed buckets across mid-day credential moves
 - Attempts, successes, failures, provider rate-limit responses
 - Provider-reported tokens and estimated tokens in **separate columns**
+- `GET /admin/v1/usage/summary?group_by=account` exposes both `account_id` and `attribution_status` (`'attributed' | 'legacy_unattributed'`).
 
 ### 2.2 Provider-reported tokens (preferred)
 
@@ -89,11 +91,11 @@ Per day/provider/credential (`usage_daily`):
 
 Rules:
 
-- A provider-reported remaining value is stored in `quota_snapshots` with its `reset_at` (only if reported).
+- A provider-reported remaining value is stored in `quota_snapshots` with its optional historical `account_id` (surfaced as `captured_account_id` on `GET /admin/v1/quotas`, alongside the credential's live `account_id`) and `reset_at` (only if reported).
 - RelayNest-observed request/attempt counts are shown separately as `LOCALLY-OBSERVED` with their coverage; they are not provider quota numbers.
 - Reset times are never guessed; if absent, show “reset time not reported”.
-- Separate credentials do not have additive quotas; the UI never combines them into one “total remaining”.
-- Multiple credentials for one provider are shown per credential.
+- Separate credentials and separate Accounts never pool or combine quotas into one “total remaining”.
+- Multiple credentials/accounts for one provider are shown individually.
 
 ---
 
@@ -228,6 +230,7 @@ Configurable in the app. These are RelayNest warnings, **not** provider or Cloud
     "last_metrics_refresh_at": 1765284000000,
     "stale": false,
     "providers": { "total": 4, "enabled": 4, "healthy": 3, "degraded": 0, "cooldown": 1, "invalid": 0, "disabled": 0 },
+    "accounts": { "total": 6, "enabled": 6, "healthy": 4, "cooldown": 1, "invalid": 0, "usable": 4, "no_credentials": 1 },
     "credentials": { "total": 5, "enabled": 5, "invalid": 0, "cooldown": 1 },
     "keys": { "total": 2, "enabled": 2 },
     "models": { "total": 12, "enabled": 12 },

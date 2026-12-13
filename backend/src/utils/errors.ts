@@ -18,6 +18,8 @@ export type ErrorCode =
   | 'model_not_found'
   | 'not_found'
   | 'conflict'
+  | 'account_provider_mismatch'
+  | 'account_label_conflict'
   | 'payload_too_large'
   | 'validation_failed'
   | 'rate_limited'

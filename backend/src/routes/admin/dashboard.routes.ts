@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../../types';
 import { createContainer } from '../../container';
+import { toAccountDto } from '../../services/account.service';
 import { toMaskedCredentialDto } from '../../services/credential.service';
 import { toRoutingPolicyDto } from './routing.routes';
 import type { InMemoryIpLimiter } from '../../services/rate-limit.service';
@@ -23,6 +24,7 @@ export function createAdminDashboardRoutes(
 
     const [
       providers,
+      accountRows,
       credentialRows,
       quotas,
       keys,
@@ -37,6 +39,7 @@ export function createAdminDashboardRoutes(
       staleAfterSeconds,
     ] = await Promise.all([
       services.providers.list(),
+      repos.accounts.list(),
       repos.credentials.listAll(),
       services.quotas.listCredentialQuotas(),
       services.keys.list(),
@@ -50,6 +53,14 @@ export function createAdminDashboardRoutes(
       services.alerts.list(true, 50),
       services.settings.getNumber('metrics.local_stale_after_seconds', 120),
     ]);
+
+    const credsByAccount = new Map<string, typeof credentialRows>();
+    for (const row of credentialRows) {
+      const list = credsByAccount.get(row.account_id) ?? [];
+      list.push(row);
+      credsByAccount.set(row.account_id, list);
+    }
+    const accounts = accountRows.map((a) => toAccountDto(a, credsByAccount.get(a.id) ?? [], now));
 
     const quotaByCred = new Map(
       quotas.map((q) => [String(q.credential_id), q]),
@@ -80,6 +91,7 @@ export function createAdminDashboardRoutes(
         data: {
           gateway_base_url: `${gatewayBaseOrigin}/v1`,
           providers,
+          accounts,
           credentials,
           keys,
           groups,

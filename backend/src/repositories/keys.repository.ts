@@ -129,14 +129,21 @@ export class KeysRepository {
     ]);
   }
 
-  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
-    await this.db
+  prepareTouchLastUsedThrottledStatement(
+    id: string,
+    now: number,
+    throttleMs = 3_600_000,
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
         `UPDATE gateway_clients SET last_used_at = ?
          WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)`,
       )
-      .bind(now, id, now - throttleMs)
-      .run();
+      .bind(now, id, now - throttleMs);
+  }
+
+  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
+    await this.prepareTouchLastUsedThrottledStatement(id, now, throttleMs).run();
   }
 
   async getCounts(): Promise<{ total: number; enabled: number }> {

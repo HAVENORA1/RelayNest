@@ -13,7 +13,7 @@ export function createAdminBackupRoutes(): Hono<{
     const { services } = createContainer(c.env);
     const exported = await services.backup.exportNonSecret();
     await services.audit.record('backup.export', 'backup', null, {
-      schema_version: 1,
+      schema_version: exported.schema_version,
     });
     return c.json({ data: exported }, 200);
   });

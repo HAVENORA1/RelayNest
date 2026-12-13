@@ -349,33 +349,46 @@ Auth: `Authorization: Bearer rna_...` on every request. Missing/invalid → `401
 | POST | `/providers` | Create provider |
 | GET | `/providers/:id` | Provider detail |
 | PATCH | `/providers/:id` | Update provider |
-| DELETE | `/providers/:id` | Delete provider (cascades credentials/models; confirm in UI) |
-| POST | `/providers/:id/test` | Cheap provider connection test |
+| DELETE | `/providers/:id` | Delete provider (cascades accounts/credentials/models; confirm in UI) |
+| POST | `/providers/:id/test` | Cheap provider connection test (resolves optional `account_id` / `credential_id`) |
+| POST | `/providers/:id/reset-health` | Reset provider health & open circuit state |
 | GET | `/providers/:id/remote-models` | List provider's models when the API supports it |
+| GET | `/providers/:providerId/accounts` | List accounts under a provider with safe rollups (`credential_count`, `usable_credential_count`, `effective_availability`) |
+| POST | `/providers/:providerId/accounts` | Create provider account (unique label per provider) |
+| GET | `/accounts/:id` | Account detail + summary + credential count |
+| PATCH | `/accounts/:id` | Update account `label`/`priority`/`enabled`/`owner_note` |
+| DELETE | `/accounts/:id` | Guarded delete (`reassign_to_account_id`, `transfer_model_eligibility`, `on_empty_model_eligibility`, `confirm_last_account`) |
+| POST | `/accounts/:id/test` | Explicit account-scoped connection test |
+| POST | `/accounts/:id/reset-health` | Reset account circuit/failure health & probe lease |
+| GET | `/accounts/:accountId/credentials` | List masked credentials belonging to an account |
+| POST | `/accounts/:accountId/credentials` | Add credential bound explicitly to `accountId` |
 | GET | `/groups` | List fallback groups (gateway-facing model ids) |
 | POST | `/groups` | Create fallback group (explicit compatibility contract) |
 | GET | `/groups/:id` | Group detail incl. members and capabilities |
 | PATCH | `/groups/:id` | Update group identity/required capabilities (member re-validation) |
 | DELETE | `/groups/:id` | Delete group + member mappings (confirm in UI) |
-| GET | `/providers/:providerId/credentials` | List credentials (masked) |
-| POST | `/providers/:providerId/credentials` | Add credential (secret in, never out) |
-| PATCH | `/credentials/:id` | Rename/enable/disable |
+| GET | `/providers/:providerId/credentials` | List credentials (masked, with `account_id`) |
+| POST | `/providers/:providerId/credentials` | Add credential (`account_id` optional for backward-compatible default account fallback) |
+| PATCH | `/credentials/:id` | Rename/enable/disable/reassign `account_id` (re-validating provider match) |
 | DELETE | `/credentials/:id` | Delete credential |
-| POST | `/credentials/:id/test` | Test credential |
-| GET | `/models` | List configured models |
+| POST | `/credentials/:id/test` | Test specific credential using its bound account context |
+| GET | `/models` | List configured models (includes `eligibility_mode` & `eligible_account_ids`) |
 | POST | `/models` | Add model mapping |
 | PATCH | `/models/:id` | Update model |
 | DELETE | `/models/:id` | Delete model |
 | POST | `/models/:id/test` | Verify model availability |
 | GET | `/keys` | List RelayNest keys (masked) |
 | POST | `/keys` | Create RelayNest key (plaintext once) |
+| PATCH | `/keys/:id` | Update RelayNest key label/enabled/per-minute limit |
 | POST | `/keys/:id/revoke` | Revoke key |
 | POST | `/keys/:id/rotate` | Revoke + create replacement (plaintext once) |
 | GET | `/routing` | Get active routing policy |
 | PATCH | `/routing` | Update routing policy |
-| GET | `/usage/summary` | Aggregated usage (`group_by=provider|model|credential|day`) |
-| GET | `/usage/events` | Recent usage events (paginated) |
-| GET | `/hosting` | Cloudflare/hosting metrics with source labels |
+| GET | `/usage/summary` | Aggregated usage (`group_by=provider|account|model|credential|day`, optional `?since=`) |
+| GET | `/usage/events` | Recent usage events (composite `(created_at, id)` pagination) |
+| GET | `/requests` | Recent gateway requests list |
+| GET | `/quotas` | Latest credential quota snapshots with live `account_id` & snapshot `captured_account_id` |
+| GET | `/hosting` | Cloudflare/hosting metrics with source labels & `worker_subrequests_daily` |
 | GET | `/alerts` | Active/recent alerts |
 | PATCH | `/alerts/thresholds` | Update warning thresholds |
 | POST | `/alerts/:id/ack` | Acknowledge alert |
@@ -525,5 +538,6 @@ PATCH /admin/v1/routing
 
 - Gateway changes are additive within `v1`; breaking changes require `v2`.
 - New optional admin fields are additive; removed/renamed fields require an admin version bump.
-- `docs/03-api-contract.md` is updated in the same change as any contract change.
+- `docs/03-api-contract.md` and `ACCOUNT_API_CONTRACT.md` are updated in the same change as any contract change.
+- Backup/restore v2 contract (`GET /admin/v1/backup/export` sets `schema_version: 2`, `credential_restore_supported: false`, and `warnings[]`) preserves v1 import compatibility; see `ACCOUNT_API_CONTRACT.md`.
 - Deprecations are announced in the contract doc and mirrored in the app's diagnostics screen.

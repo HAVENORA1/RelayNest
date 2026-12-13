@@ -60,20 +60,38 @@ describe('Capability-Aware Routing, Fallback, Cooldown, Circuit Breaker & Timeou
     await bundle.db.batch([
       bundle.db
         .prepare(
-          `INSERT INTO credentials (id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
-           VALUES ('cred_1', 'p1', 'k1', ?, 1, ?, 1, 'healthy', ?, ?)`,
+          `INSERT INTO accounts (id, provider_id, label, priority, enabled, health_status, created_at, updated_at)
+           VALUES ('acct_1', 'p1', 'Acct 1', 100, 1, 'healthy', ?, ?)`,
+        )
+        .bind(now, now),
+      bundle.db
+        .prepare(
+          `INSERT INTO accounts (id, provider_id, label, priority, enabled, health_status, created_at, updated_at)
+           VALUES ('acct_2', 'p2', 'Acct 2', 100, 1, 'healthy', ?, ?)`,
+        )
+        .bind(now, now),
+      bundle.db
+        .prepare(
+          `INSERT INTO accounts (id, provider_id, label, priority, enabled, health_status, created_at, updated_at)
+           VALUES ('acct_3', 'p3', 'Acct 3', 100, 1, 'healthy', ?, ?)`,
+        )
+        .bind(now, now),
+      bundle.db
+        .prepare(
+          `INSERT INTO credentials (id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
+           VALUES ('cred_1', 'p1', 'acct_1', 'k1', ?, 1, ?, 1, 'healthy', ?, ?)`,
         )
         .bind(c1.ciphertext, c1.fingerprint, now, now),
       bundle.db
         .prepare(
-          `INSERT INTO credentials (id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
-           VALUES ('cred_2', 'p2', 'k2', ?, 1, ?, 1, 'healthy', ?, ?)`,
+          `INSERT INTO credentials (id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
+           VALUES ('cred_2', 'p2', 'acct_2', 'k2', ?, 1, ?, 1, 'healthy', ?, ?)`,
         )
         .bind(c2.ciphertext, c2.fingerprint, now, now),
       bundle.db
         .prepare(
-          `INSERT INTO credentials (id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
-           VALUES ('cred_3', 'p3', 'k3', ?, 1, ?, 1, 'healthy', ?, ?)`,
+          `INSERT INTO credentials (id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
+           VALUES ('cred_3', 'p3', 'acct_3', 'k3', ?, 1, ?, 1, 'healthy', ?, ?)`,
         )
         .bind(c3.ciphertext, c3.fingerprint, now, now),
     ]);
@@ -500,17 +518,17 @@ describe('Capability-Aware Routing, Fallback, Cooldown, Circuit Breaker & Timeou
     const today = new Date().toISOString().slice(0, 10);
     await bundle.db
       .prepare(
-        `INSERT INTO usage_daily (date, provider_id, credential_id, attempts_count, success_count, failure_count, updated_at)
-         VALUES (?, 'p1', 'cred_1', 999, 999, 0, ?)
-         ON CONFLICT(date, provider_id, credential_id) DO UPDATE SET attempts_count = 999`,
+        `INSERT INTO usage_daily (date, provider_id, account_id, account_bucket, credential_id, attempts_count, success_count, failure_count, updated_at)
+         VALUES (?, 'p1', 'acct_1', 'acct_1', 'cred_1', 999, 999, 0, ?)
+         ON CONFLICT(date, provider_id, account_bucket, credential_id) DO UPDATE SET attempts_count = 999`,
       )
       .bind(today, now)
       .run();
     await bundle.db
       .prepare(
-        `INSERT INTO usage_daily (date, provider_id, credential_id, attempts_count, success_count, failure_count, updated_at)
-         VALUES (?, 'p2', 'cred_2', 1, 1, 0, ?)
-         ON CONFLICT(date, provider_id, credential_id) DO UPDATE SET attempts_count = 1`,
+        `INSERT INTO usage_daily (date, provider_id, account_id, account_bucket, credential_id, attempts_count, success_count, failure_count, updated_at)
+         VALUES (?, 'p2', 'acct_2', 'acct_2', 'cred_2', 1, 1, 0, ?)
+         ON CONFLICT(date, provider_id, account_bucket, credential_id) DO UPDATE SET attempts_count = 1`,
       )
       .bind(today, now)
       .run();
@@ -611,10 +629,11 @@ describe('Capability-Aware Routing, Fallback, Cooldown, Circuit Breaker & Timeou
     expect(p1Concurrent?.circuit_open_until).toBeGreaterThan(Date.now());
 
     // 3. Half-open probe failure doubles circuit_cooldown_seconds (60s * 2 = 120s)
-    await bundle.db
-      .prepare("UPDATE providers SET circuit_open_until = ? WHERE id = 'p1'")
-      .bind(Date.now() - 1000)
-      .run();
+    const pastOpen = Date.now() - 1000;
+    await bundle.db.batch([
+      bundle.db.prepare("UPDATE providers SET circuit_open_until = ? WHERE id = 'p1'").bind(pastOpen),
+      bundle.db.prepare("UPDATE accounts SET circuit_open_until = ? WHERE id = 'acct_1'").bind(pastOpen),
+    ]);
     mockFetch.enqueue(() => jsonResponse({ error: { message: 'probe fail' } }, 503));
     await app.request(
       '/v1/chat/completions',
@@ -654,11 +673,18 @@ describe('Capability-Aware Routing, Fallback, Cooldown, Circuit Breaker & Timeou
       )
       .bind(now, now)
       .run();
+    await bundle.db
+      .prepare(
+        `INSERT INTO accounts (id, provider_id, label, priority, enabled, health_status, created_at, updated_at)
+         VALUES ('acct_gem', 'p_gem', 'Gem Acct', 100, 1, 'healthy', ?, ?)`,
+      )
+      .bind(now, now)
+      .run();
     const gemEnc = await enc.encryptCredential('AIzaFakeGemSecret123', 'p_gem', 'cred_gem');
     await bundle.db
       .prepare(
-        `INSERT INTO credentials (id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
-         VALUES ('cred_gem', 'p_gem', 'gk', ?, 1, ?, 1, 'healthy', ?, ?)`,
+        `INSERT INTO credentials (id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
+         VALUES ('cred_gem', 'p_gem', 'acct_gem', 'gk', ?, 1, ?, 1, 'healthy', ?, ?)`,
       )
       .bind(gemEnc.ciphertext, gemEnc.fingerprint, now, now)
       .run();

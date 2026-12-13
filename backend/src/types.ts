@@ -1,4 +1,6 @@
 import type { WriteBudgetReservationHandle } from './services/write-budget.service';
+import type { SettingsService } from './services/settings.service';
+import type { RoutingPolicyRow } from './repositories/routing.repository';
 import type { TrackedD1Database } from './utils/tracked-d1';
 
 export interface RateLimitBinding {
@@ -32,6 +34,8 @@ export interface AppVariables {
   isAdmin?: boolean;
   trackedDb?: TrackedD1Database;
   writeReservation?: WriteBudgetReservationHandle;
+  sharedSettings?: SettingsService;
+  preloadedPolicy?: RoutingPolicyRow;
   rateLimitInfo?: {
     limit: number;
     remaining: number;
@@ -73,6 +77,14 @@ export type AdapterType = 'openai_compatible' | 'gemini' | 'generic_http';
 export type AuthType = 'bearer' | 'x_goog_api_key' | 'custom_header';
 export type CostClass = 'free' | 'paid' | 'unknown';
 export type HealthStatus = 'healthy' | 'degraded' | 'cooldown' | 'invalid' | 'unknown';
+export type EligibilityMode = 'all_accounts' | 'selected_accounts';
+export type AccountAvailability =
+  | 'usable'
+  | 'no_credentials'
+  | 'all_credentials_disabled'
+  | 'all_credentials_invalid'
+  | 'cooldown'
+  | 'disabled';
 export type SelectionStrategy =
   | 'priority'
   | 'round_robin'

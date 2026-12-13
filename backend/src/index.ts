@@ -19,6 +19,7 @@ import { createGatewayRoutes, type GatewayRouteOptions } from './routes/gateway.
 import { createAdminSessionRoutes } from './routes/admin/session.routes';
 import { createAdminDashboardRoutes } from './routes/admin/dashboard.routes';
 import { createAdminProvidersRoutes } from './routes/admin/providers.routes';
+import { createAdminAccountsRoutes } from './routes/admin/accounts.routes';
 import { createAdminCredentialsRoutes } from './routes/admin/credentials.routes';
 import { createAdminGroupsRoutes } from './routes/admin/groups.routes';
 import { createAdminModelsRoutes } from './routes/admin/models.routes';
@@ -66,6 +67,7 @@ export function createApp(options?: AppOptions): Hono<{
   admin.route('/', createAdminSessionRoutes());
   admin.route('/', createAdminDashboardRoutes(preAuthLimiter));
   admin.route('/', createAdminProvidersRoutes());
+  admin.route('/', createAdminAccountsRoutes());
   admin.route('/', createAdminCredentialsRoutes());
   admin.route('/', createAdminGroupsRoutes());
   admin.route('/', createAdminModelsRoutes());

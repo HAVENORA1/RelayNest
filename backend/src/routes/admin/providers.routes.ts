@@ -1,10 +1,14 @@
 import { Hono } from 'hono';
 import type { AppVariables, Env } from '../../types';
 import { createContainer } from '../../container';
-import { readBoundedJsonBody } from '../../middleware/validation.middleware';
+import {
+  readBoundedJsonBody,
+  readOptionalBoundedJsonBody,
+} from '../../middleware/validation.middleware';
 import {
   parseStrictBody,
   ProviderCreateSchema,
+  ProviderTestRequestSchema,
   ProviderUpdateSchema,
 } from '../../schemas/admin.schema';
 
@@ -53,9 +57,13 @@ export function createAdminProvidersRoutes(): Hono<{
 
   router.post('/providers/:id/test', async (c) => {
     const { services } = createContainer(c.env);
+    const limit = await services.settings.getNumber('admin.body_limit_bytes', 262_144);
+    const raw = await readOptionalBoundedJsonBody(c.req.raw, limit);
+    const input = parseStrictBody(ProviderTestRequestSchema, raw);
     const result = await services.providers.testConnection(
       c.req.param('id'),
       c.get('requestId'),
+      input,
     );
     return c.json({ data: result }, 200);
   });

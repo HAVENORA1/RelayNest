@@ -9,6 +9,23 @@ import { utcDateString } from '../utils/time';
 export class UsageService {
   constructor(private readonly usageRepo: UsageRepository) {}
 
+  prepareGatewayRequestStatement(row: GatewayRequestRow): D1PreparedStatement {
+    return this.usageRepo.prepareInsertGatewayRequestStatement(row);
+  }
+
+  prepareAttemptStatements(
+    event: UsageEventRow,
+    isRateLimit: boolean,
+    options?: { skipEventInsert?: boolean },
+  ): D1PreparedStatement[] {
+    return this.usageRepo.prepareRecordAttemptStatements(
+      event,
+      utcDateString(event.created_at),
+      isRateLimit,
+      options,
+    );
+  }
+
   async recordGatewayRequestBestEffort(row: GatewayRequestRow): Promise<void> {
     try {
       await this.usageRepo.insertGatewayRequest(row);
@@ -41,7 +58,10 @@ export class UsageService {
     }
   }
 
-  async summarize(groupBy: 'provider' | 'model' | 'credential' | 'day', sinceMs?: number) {
+  async summarize(
+    groupBy: 'provider' | 'account' | 'model' | 'credential' | 'day',
+    sinceMs?: number,
+  ) {
     const rows = await this.usageRepo.summarizeUsage(groupBy, sinceMs);
     return {
       group_by: groupBy,

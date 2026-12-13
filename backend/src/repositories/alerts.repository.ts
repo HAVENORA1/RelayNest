@@ -42,6 +42,47 @@ export class AlertsRepository {
     return row !== null;
   }
 
+  prepareCreateDedupedStatement(
+    row: AlertEventRow,
+    sinceMs: number,
+    requireProviderCooldown?: { providerId: string; now: number },
+  ): D1PreparedStatement {
+    const providerClause = requireProviderCooldown
+      ? ` AND EXISTS (SELECT 1 FROM providers p WHERE p.id = ? AND p.health_status = 'cooldown' AND p.circuit_open_until > ?)`
+      : '';
+    const params: unknown[] = [
+      row.id,
+      row.type,
+      row.severity,
+      row.title,
+      row.detail,
+      row.resource_type,
+      row.resource_id,
+      row.dedupe_key,
+      row.created_at,
+      row.acknowledged_at,
+      row.resolved_at,
+      row.dedupe_key,
+      sinceMs,
+    ];
+    if (requireProviderCooldown) {
+      params.push(requireProviderCooldown.providerId, requireProviderCooldown.now);
+    }
+    return this.db
+      .prepare(
+        `INSERT INTO alert_events (
+          id, type, severity, title, detail, resource_type, resource_id,
+          dedupe_key, created_at, acknowledged_at, resolved_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM alert_events
+          WHERE dedupe_key = ? AND resolved_at IS NULL AND created_at >= ?
+        )${providerClause}`,
+      )
+      .bind(...params);
+  }
+
   async create(row: AlertEventRow): Promise<void> {
     await this.db
       .prepare(

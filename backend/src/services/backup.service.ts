@@ -1,4 +1,5 @@
-import type { Env } from '../types';
+import type { EligibilityMode, Env, GroupRequiredCapabilities, ModelCapabilities } from '../types';
+import { AccountsRepository } from '../repositories/accounts.repository';
 import { ProvidersRepository } from '../repositories/providers.repository';
 import { FallbackGroupsRepository } from '../repositories/fallback-groups.repository';
 import { ModelsRepository } from '../repositories/models.repository';
@@ -13,7 +14,6 @@ import {
   GenericHttpMappingSchema,
   parseStrictBody,
 } from '../schemas/admin.schema';
-import type { GroupRequiredCapabilities, ModelCapabilities } from '../types';
 import { SettingsService, type PlatformLimitSetting } from './settings.service';
 import { RelayNestError } from '../utils/errors';
 import { validateExtraHeaders, validateProviderUrl } from '../utils/ssrf';
@@ -23,12 +23,16 @@ export interface BackupImportOptions {
   allowAllowlistChange?: boolean;
 }
 
+const CREDENTIAL_RESTORE_WARNING =
+  'Provider credentials (encrypted API keys) and gateway client keys are never exported or restored. Add credentials under Accounts and issue new gateway keys after restoring on a clean database.';
+
 export class BackupService {
   private readonly settingsService: SettingsService;
 
   constructor(
     private readonly db: D1Database,
     private readonly providersRepo: ProvidersRepository,
+    private readonly accountsRepo: AccountsRepository,
     private readonly groupsRepo: FallbackGroupsRepository,
     private readonly modelsRepo: ModelsRepository,
     private readonly routingRepo: RoutingRepository,
@@ -41,15 +45,19 @@ export class BackupService {
     this.settingsService = settingsService ?? new SettingsService(settingsRepo);
   }
 
-  /** Exports non-secret configuration ONLY (never provider secrets or key hashes). */
+  /** Exports non-secret configuration ONLY (schema_version 2; never secrets, fingerprints, or key hashes). */
   async exportNonSecret(): Promise<Record<string, unknown>> {
-    const [providers, groups, models, policy, settings, keys] = await Promise.all([
+    const [providers, accounts, groups, models, policy, settings, keys, maeRes] = await Promise.all([
       this.providersRepo.list(),
+      this.accountsRepo.list(),
       this.groupsRepo.list(),
       this.modelsRepo.list(),
       this.routingRepo.getActivePolicy(),
       this.settingsRepo.listAll(),
       this.keysRepo.list(),
+      this.db
+        .prepare('SELECT model_id, account_id FROM model_account_eligibility ORDER BY model_id ASC, account_id ASC')
+        .all<{ model_id: string; account_id: string }>(),
     ]);
 
     const settingsObj: Record<string, unknown> = {};
@@ -62,8 +70,10 @@ export class BackupService {
     }
 
     return {
-      schema_version: 1,
+      schema_version: 2,
       exported_at: nowMs(),
+      credential_restore_supported: false,
+      warnings: [CREDENTIAL_RESTORE_WARNING],
       providers: providers.map((p) => ({
         id: p.id,
         name: p.name,
@@ -77,6 +87,14 @@ export class BackupService {
         priority: p.priority,
         timeout_ms: p.timeout_ms,
         fallback_enabled: p.fallback_enabled,
+      })),
+      accounts: accounts.map((a) => ({
+        id: a.id,
+        provider_id: a.provider_id,
+        label: a.label,
+        owner_note: a.owner_note,
+        priority: a.priority,
+        enabled: a.enabled,
       })),
       fallback_groups: groups.map((g) => ({
         id: g.id,
@@ -94,10 +112,15 @@ export class BackupService {
         display_name: m.display_name,
         cost_class: m.cost_class,
         enabled: m.enabled,
+        eligibility_mode: m.eligibility_mode,
         capabilities_json: m.capabilities_json,
         context_length: m.context_length,
         max_output_tokens: m.max_output_tokens,
         metadata_json: m.metadata_json,
+      })),
+      model_account_eligibility: maeRes.results.map((r) => ({
+        model_id: r.model_id,
+        account_id: r.account_id,
       })),
       routing_policy: policy
         ? {
@@ -142,8 +165,7 @@ export class BackupService {
       }
     }
 
-    // Enforce trust boundary on security.provider_host_allowlist:
-    // never let an unapproved backup silently replace the active security allowlist.
+    // Enforce trust boundary on security.provider_host_allowlist
     const currentAllowlist = await this.settingsRepo.getJson<string[]>(
       'security.provider_host_allowlist',
       [],
@@ -178,7 +200,23 @@ export class BackupService {
         ? importedAllowlist
         : currentAllowlist;
 
-    // Validate provider URLs, headers, auth_header_name, request_path, and detect duplicates
+    // Fetch existing DB state for conflict & FK verification
+    const [existingProviders, existingAccounts, existingGroups, existingModels] = await Promise.all([
+      this.providersRepo.list(),
+      this.accountsRepo.list(),
+      this.groupsRepo.list(),
+      this.modelsRepo.list(),
+    ]);
+    const existingProvMap = new Map(existingProviders.map((p) => [p.id, p]));
+    const existingProvByName = new Map(existingProviders.map((p) => [p.name.toLowerCase(), p]));
+    const existingAcctMap = new Map(existingAccounts.map((a) => [a.id, a]));
+    const existingAcctByProvLabel = new Map(
+      existingAccounts.map((a) => [`${a.provider_id}::${a.label.toLowerCase()}`, a]),
+    );
+    const existingGrpMap = new Map(existingGroups.map((g) => [g.id, g]));
+    const existingModelMap = new Map(existingModels.map((m) => [m.id, m]));
+
+    // Validate provider URLs, headers, duplicates & DB name collisions
     const providerIds = new Set<string>();
     const providerNames = new Set<string>();
     const importedProvidersMap = new Map<string, NonNullable<typeof data.providers>[number]>();
@@ -235,9 +273,69 @@ export class BackupService {
           retryable: false,
         });
       }
+      const existingByName = existingProvByName.get(p.name.toLowerCase());
+      if (existingByName && existingByName.id !== p.id) {
+        throw new RelayNestError({
+          httpStatus: 409,
+          code: 'conflict',
+          message: `Provider name "${p.name}" conflicts with existing provider ${existingByName.id}.`,
+          type: 'invalid_request_error',
+          retryable: false,
+        });
+      }
       providerIds.add(p.id);
       providerNames.add(p.name.toLowerCase());
       importedProvidersMap.set(p.id, p);
+    }
+
+    // Validate v2 accounts (duplicates in payload, provider FK, existing DB ID/label conflicts)
+    const accountIds = new Set<string>();
+    const accountProvLabels = new Set<string>();
+    const importedAccountsMap = new Map<string, NonNullable<typeof data.accounts>[number]>();
+    for (const a of data.accounts ?? []) {
+      const provLabelKey = `${a.provider_id}::${a.label.toLowerCase()}`;
+      if (accountIds.has(a.id) || accountProvLabels.has(provLabelKey)) {
+        throw new RelayNestError({
+          httpStatus: 409,
+          code: 'conflict',
+          message: `Duplicate account in backup payload: ${a.label} (${a.id})`,
+          type: 'invalid_request_error',
+          retryable: false,
+        });
+      }
+      const targetProvider = importedProvidersMap.get(a.provider_id) ?? existingProvMap.get(a.provider_id);
+      if (!targetProvider) {
+        throw new RelayNestError({
+          httpStatus: 422,
+          code: 'validation_failed',
+          message: `Account "${a.label}" references missing provider "${a.provider_id}".`,
+          type: 'invalid_request_error',
+          retryable: false,
+        });
+      }
+      const existingById = existingAcctMap.get(a.id);
+      if (existingById && existingById.provider_id !== a.provider_id) {
+        throw new RelayNestError({
+          httpStatus: 409,
+          code: 'account_provider_mismatch',
+          message: `Existing account "${a.id}" belongs to provider "${existingById.provider_id}", not "${a.provider_id}".`,
+          type: 'invalid_request_error',
+          retryable: false,
+        });
+      }
+      const existingByLabel = existingAcctByProvLabel.get(provLabelKey);
+      if (existingByLabel && existingByLabel.id !== a.id) {
+        throw new RelayNestError({
+          httpStatus: 409,
+          code: 'account_label_conflict',
+          message: `Account label "${a.label}" already belongs to existing account "${existingByLabel.id}" under provider "${a.provider_id}".`,
+          type: 'invalid_request_error',
+          retryable: false,
+        });
+      }
+      accountIds.add(a.id);
+      accountProvLabels.add(provLabelKey);
+      importedAccountsMap.set(a.id, a);
     }
 
     const groupIds = new Set<string>();
@@ -258,18 +356,11 @@ export class BackupService {
       importedGroupsMap.set(g.id, g);
     }
 
-    // Resolve existing DB providers/groups for foreign-key & capability verification (including dryRun)
-    const [existingProviders, existingGroups] = await Promise.all([
-      this.providersRepo.list(),
-      this.groupsRepo.list(),
-    ]);
-    const existingProvMap = new Map(existingProviders.map((p) => [p.id, p]));
-    const existingGrpMap = new Map(existingGroups.map((g) => [g.id, g]));
-
     const modelCompositeKeys = new Set<string>();
+    const importedModelsMap = new Map<string, NonNullable<typeof data.models>[number]>();
     for (const m of data.models ?? []) {
       const comp = `${m.group_id}::${m.provider_id}::${m.upstream_model_id}`;
-      if (modelCompositeKeys.has(comp)) {
+      if (modelCompositeKeys.has(comp) || importedModelsMap.has(m.id)) {
         throw new RelayNestError({
           httpStatus: 409,
           code: 'conflict',
@@ -279,6 +370,7 @@ export class BackupService {
         });
       }
       modelCompositeKeys.add(comp);
+      importedModelsMap.set(m.id, m);
 
       const targetProvider = importedProvidersMap.get(m.provider_id) ?? existingProvMap.get(m.provider_id);
       const targetGroup = importedGroupsMap.get(m.group_id) ?? existingGrpMap.get(m.group_id);
@@ -338,7 +430,82 @@ export class BackupService {
       }
     }
 
-    // Platform cap on routing_policy (settings already validated above)
+    // Validate v2 model_account_eligibility & selected_accounts non-empty invariants
+    const maePairsSeen = new Set<string>();
+    const maeByModel = new Map<string, string[]>();
+    if (data.schema_version === 2) {
+      for (const pair of data.model_account_eligibility ?? []) {
+        const key = `${pair.model_id}::${pair.account_id}`;
+        if (maePairsSeen.has(key)) {
+          throw new RelayNestError({
+            httpStatus: 409,
+            code: 'conflict',
+            message: `Duplicate model_account_eligibility pair in backup payload: (${pair.model_id}, ${pair.account_id})`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+        maePairsSeen.add(key);
+
+        const targetModel = importedModelsMap.get(pair.model_id) ?? existingModelMap.get(pair.model_id);
+        const targetAcct = importedAccountsMap.get(pair.account_id) ?? existingAcctMap.get(pair.account_id);
+        if (!targetModel) {
+          throw new RelayNestError({
+            httpStatus: 422,
+            code: 'validation_failed',
+            message: `model_account_eligibility references missing model "${pair.model_id}".`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+        if (!targetAcct) {
+          throw new RelayNestError({
+            httpStatus: 422,
+            code: 'validation_failed',
+            message: `model_account_eligibility references missing account "${pair.account_id}".`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+        if (targetModel.provider_id !== targetAcct.provider_id) {
+          throw new RelayNestError({
+            httpStatus: 422,
+            code: 'validation_failed',
+            message: `Cross-provider model eligibility rejected for model "${pair.model_id}" and account "${pair.account_id}".`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+        const list = maeByModel.get(pair.model_id) ?? [];
+        list.push(pair.account_id);
+        maeByModel.set(pair.model_id, list);
+      }
+
+      for (const m of data.models ?? []) {
+        const targetMode: EligibilityMode = m.eligibility_mode ?? 'all_accounts';
+        const pairs = maeByModel.get(m.id) ?? [];
+        if (targetMode === 'selected_accounts' && pairs.length === 0) {
+          throw new RelayNestError({
+            httpStatus: 422,
+            code: 'validation_failed',
+            message: `Model "${m.upstream_model_id}" uses selected_accounts but has zero eligible accounts in model_account_eligibility.`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+        if (targetMode === 'all_accounts' && pairs.length > 0) {
+          throw new RelayNestError({
+            httpStatus: 422,
+            code: 'validation_failed',
+            message: `Model "${m.upstream_model_id}" uses all_accounts and cannot contain model_account_eligibility entries.`,
+            type: 'invalid_request_error',
+            retryable: false,
+          });
+        }
+      }
+    }
+
+    // Platform cap on routing_policy
     const platformCapSetting =
       (data.settings?.['platform.max_request_duration_ms'] as PlatformLimitSetting | undefined) ??
       (await this.settingsRepo.getJson<PlatformLimitSetting | null>('platform.max_request_duration_ms', null));
@@ -359,9 +526,14 @@ export class BackupService {
 
     const summary = {
       dry_run: dryRun,
+      schema_version: data.schema_version,
+      credential_restore_supported: false,
+      warnings: [CREDENTIAL_RESTORE_WARNING],
       providers_count: data.providers?.length ?? 0,
+      accounts_count: data.accounts?.length ?? 0,
       fallback_groups_count: data.fallback_groups?.length ?? 0,
       models_count: data.models?.length ?? 0,
+      model_account_eligibility_count: data.model_account_eligibility?.length ?? 0,
       has_routing_policy: Boolean(data.routing_policy),
       settings_count: data.settings ? Object.keys(data.settings).length : 0,
     };
@@ -410,6 +582,35 @@ export class BackupService {
       );
     }
 
+    if (data.schema_version === 2) {
+      for (const a of data.accounts ?? []) {
+        statements.push(
+          this.db
+            .prepare(
+              `INSERT INTO accounts (
+                id, provider_id, label, owner_note, priority, enabled, health_status,
+                circuit_open_until, half_open_probe_token, half_open_probe_expires_at,
+                consecutive_failures, last_failure_at, last_used_at, last_error_code,
+                last_health_check_at, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, 'unknown', NULL, NULL, NULL, 0, NULL, NULL, NULL, NULL, ?, ?)
+              ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label, owner_note = excluded.owner_note,
+                priority = excluded.priority, enabled = excluded.enabled, updated_at = excluded.updated_at`,
+            )
+            .bind(
+              a.id,
+              a.provider_id,
+              a.label,
+              a.owner_note ?? null,
+              a.priority ?? 100,
+              a.enabled,
+              now,
+              now,
+            ),
+        );
+      }
+    }
+
     for (const g of data.fallback_groups ?? []) {
       statements.push(
         this.db
@@ -426,15 +627,16 @@ export class BackupService {
       );
     }
 
+    // Trigger-safe models insert/update: insert as 'all_accounts' (keeping existing mode until eligibility replace step)
     for (const m of data.models ?? []) {
       statements.push(
         this.db
           .prepare(
             `INSERT INTO models (
               id, provider_id, group_id, upstream_model_id, display_name, cost_class,
-              enabled, capabilities_json, context_length, max_output_tokens, metadata_json,
+              enabled, eligibility_mode, capabilities_json, context_length, max_output_tokens, metadata_json,
               created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'all_accounts', ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
               provider_id = excluded.provider_id, group_id = excluded.group_id,
               upstream_model_id = excluded.upstream_model_id, display_name = excluded.display_name,
@@ -459,6 +661,30 @@ export class BackupService {
             now,
           ),
       );
+    }
+
+    // Deterministic per-included-model eligibility replace for v2 using trigger-safe insert-before-prune
+    if (data.schema_version === 2) {
+      for (const m of data.models ?? []) {
+        const targetMode: EligibilityMode = m.eligibility_mode ?? 'all_accounts';
+        const pairs = maeByModel.get(m.id) ?? [];
+        statements.push(
+          ...this.modelsRepo.prepareReplaceEligibilityStatements(m.id, targetMode, pairs, now),
+        );
+      }
+      // Apply standalone model_account_eligibility entries targeting existing unmentioned DB models if provided
+      for (const [modelId, pairs] of maeByModel.entries()) {
+        if (!importedModelsMap.has(modelId)) {
+          statements.push(
+            ...this.modelsRepo.prepareReplaceEligibilityStatements(
+              modelId,
+              'selected_accounts',
+              pairs,
+              now,
+            ),
+          );
+        }
+      }
     }
 
     if (data.settings) {
@@ -513,6 +739,7 @@ export class BackupService {
     }
 
     await invalidatePublicModelsCache(this.env.KV);
+    this.settingsService.invalidateCache();
     await this.auditService.record('backup.import', 'backup', null, summary);
 
     return summary;

@@ -11,6 +11,89 @@ export class AlertsService {
     private readonly settingsService: SettingsService,
   ) {}
 
+  prepareRaiseDedupedStatement(
+    input: {
+      type: string;
+      severity: AlertSeverity;
+      title: string;
+      detail: string;
+      resourceType?: string | null;
+      resourceId?: string | null;
+      requireProviderCooldown?: { providerId: string; now: number };
+    },
+    now = nowMs(),
+  ): D1PreparedStatement {
+    const dedupeKey = `${input.type}:${input.resourceId ?? 'global'}`;
+    return this.alertsRepo.prepareCreateDedupedStatement(
+      {
+        id: `alt_${crypto.randomUUID()}`,
+        type: input.type,
+        severity: input.severity,
+        title: input.title,
+        detail: input.detail,
+        resource_type: input.resourceType ?? null,
+        resource_id: input.resourceId ?? null,
+        dedupe_key: dedupeKey,
+        created_at: now,
+        acknowledged_at: null,
+        resolved_at: null,
+      },
+      now - ONE_HOUR_MS,
+      input.requireProviderCooldown,
+    );
+  }
+
+  async prepareEvaluatePercentageThresholdStatement(input: {
+    type: 'usage_threshold' | 'hosting_threshold';
+    resourceType: string;
+    resourceId: string;
+    label: string;
+    usedValue: number | null;
+    limitValue: number | null;
+    stale: boolean;
+    available: boolean;
+    now?: number;
+  }): Promise<D1PreparedStatement | null> {
+    if (!input.available || input.stale) return null;
+    if (input.usedValue === null || input.limitValue === null || input.limitValue <= 0) return null;
+
+    const pct = (input.usedValue / input.limitValue) * 100;
+    const thresholds = await this.settingsService.getAlertThresholds();
+
+    let severity: AlertSeverity | null = null;
+    let thresholdPct = 0;
+    if (pct >= thresholds.limit) {
+      severity = 'limit_reached';
+      thresholdPct = thresholds.limit;
+    } else if (pct >= thresholds.emergency) {
+      severity = 'emergency';
+      thresholdPct = thresholds.emergency;
+    } else if (pct >= thresholds.critical) {
+      severity = 'critical';
+      thresholdPct = thresholds.critical;
+    } else if (pct >= thresholds.warning) {
+      severity = 'warning';
+      thresholdPct = thresholds.warning;
+    } else if (pct >= thresholds.notice) {
+      severity = 'notice';
+      thresholdPct = thresholds.notice;
+    }
+
+    if (!severity) return null;
+
+    return this.prepareRaiseDedupedStatement(
+      {
+        type: input.type,
+        severity,
+        title: `${input.label} reached ${pct.toFixed(1)}% of configured threshold`,
+        detail: `RelayNest warning threshold (${thresholdPct}%) crossed: ${input.usedValue} / ${input.limitValue}.`,
+        resourceType: input.resourceType,
+        resourceId: input.resourceId,
+      },
+      input.now ?? nowMs(),
+    );
+  }
+
   async raiseDeduped(input: {
     type: string;
     severity: AlertSeverity;

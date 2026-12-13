@@ -366,9 +366,12 @@ Wrangler's built-in migration tracking (`d1_migrations`) is used; no custom migr
 
 | Migration | Content |
 |---|---|
-| `0001_init.sql` | All tables, constraints, indexes |
+| `0001_init.sql` | All core tables, constraints, indexes |
 | `0002_seed_defaults.sql` | Routing policy + settings defaults |
-| `0003_...` onward | Append-only; every change needs a new numbered file |
+| `0003_circuit_window.sql` | Provider `last_failure_at` circuit window support |
+| `0004_d1_write_budget.sql` | Persistent D1 write-budget daily tracking & active reservation leases |
+| `0005_accounts.sql` | First-class `accounts` entity, `credentials.account_id` (`ON DELETE RESTRICT`), `model_account_eligibility` + 5 invariant triggers, `usage_events`/`usage_daily.account_bucket`/`quota_snapshots` attribution, `routing_policies.max_per_provider_attempts`, and `backup.schema_version = 2` |
+| `0006_...` onward | Append-only; every future schema change requires a new numbered migration file |
 
 Commands (Phase 2):
 
@@ -618,6 +621,16 @@ Combined hourly cron + `hosting_metrics` cleanup + modest owner admin activity (
 
 ---
 
+### 7.6 Post-`0005_accounts.sql` Physical Write & Query Accounting (Metrics A, B, C)
+
+Following `0005_accounts.sql` and Stage 4 `db.batch()` consolidation:
+
+- **Metric A (D1 API calls per Worker invocation):** Worst-case `N = 5` half-open outage path (`4` probe failures + `1` winning probe) uses `21–22` D1 API calls without write-budget guard and `<= 25` warm / `<= 26` cold-day with write-budget guard enabled (safely below the 50 queries-per-invocation Cloudflare Workers Free ceiling). Settings are loaded once per gateway request via a single `SELECT * FROM settings` query.
+- **Metric B (SQL `totalChanges`):** Worst-case `N = 5` uses `<= 49` (guard off) / `<= 51` (guard on) logical row changes.
+- **Metric C (`W_max` worst-case physical `rows_written` reservation):** Accounts for B-tree table + secondary index write amplification (`usage_events = 8`, `usage_daily = 5`, `credentials = 5`, `credentials_quota_snapshots = 4`, `model_account_eligibility = 3`, `winAttemptMax = 38` including half-open probe leases): `W_max(N=5, M=2, non-streaming) = 168` physical writes. See `ACCOUNT_MIGRATION_AND_RECOVERY.md` for full table breakdown.
+
+---
+
 ## 8. KV namespace design
 
 | Key | Value | TTL | Invalidation |
@@ -634,9 +647,11 @@ KV is never used for security decisions, rate limits, cooldowns, or usage counte
 | Table | Non-secret export | Encrypted full backup |
 |---|---|---|
 | providers | yes (no credential refs) | yes |
-| credentials | metadata only (label, provider, fingerprint, flags) | encrypted secret blobs re-encrypted with backup password |
+| accounts | yes (`schema_version = 2`, labels/priorities/enabled) | yes |
+| credentials | metadata only (label, provider, `account_id`, fingerprint, flags; `credential_restore_supported = false` in `v2` non-secret export) | encrypted secret blobs re-encrypted with backup password |
 | fallback_groups | yes | yes |
-| models | yes | yes |
+| models | yes (`eligibility_mode`) | yes |
+| model_account_eligibility | yes (`schema_version = 2`) | yes |
 | routing_policies | yes | yes |
 | gateway_clients | **no hashes**; labels/flags only | key hashes included (cannot recover plaintext) |
 | gateway_requests / usage_* | optional aggregate export | optional |

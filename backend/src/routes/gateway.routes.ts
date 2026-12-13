@@ -4,7 +4,9 @@ import { createContainer } from '../container';
 import { createGatewayAuthMiddleware } from '../middleware/auth.middleware';
 import { createGatewayRateLimitMiddleware } from '../middleware/rate-limit.middleware';
 import { readBoundedJsonBody } from '../middleware/validation.middleware';
+import { SettingsRepository } from '../repositories/settings.repository';
 import { validateChatCompletionBody, type ValidatedChatRequest } from '../schemas/gateway.schema';
+import { SettingsService } from '../services/settings.service';
 import { shouldSkipDetailedTelemetryForStage } from '../services/write-budget.service';
 import { TrackedD1Database } from '../utils/tracked-d1';
 import { RelayNestError } from '../utils/errors';
@@ -30,7 +32,11 @@ export function createGatewayRoutes(options?: GatewayRouteOptions): Hono<{
       const requestId = c.get('requestId');
       const trackedDb = new TrackedD1Database(c.env.DB);
       c.set('trackedDb', trackedDb);
-      const { services } = createContainer({ ...c.env, DB: trackedDb });
+      const sharedSettings = new SettingsService(new SettingsRepository(trackedDb), {
+        enableRequestCache: true,
+      });
+      c.set('sharedSettings', sharedSettings);
+      const { services } = createContainer({ ...c.env, DB: trackedDb }, undefined, sharedSettings);
 
       // Reserve worst-case write budget BEFORE rate-limit DB writes execute when guard is enabled
       let policyAttempts = 3;
@@ -45,6 +51,7 @@ export function createGatewayRoutes(options?: GatewayRouteOptions): Hono<{
             services.settings.getVerifiedPlatformStreamCapMs(),
             services.settings.getNumber('gateway.stream_max_duration_ms', 600_000),
           ]);
+          c.set('preloadedPolicy', policy);
           policyAttempts = policy.max_total_attempts;
           overallTimeoutMs =
             platformReqCap !== null
@@ -96,7 +103,7 @@ export function createGatewayRoutes(options?: GatewayRouteOptions): Hono<{
       const trackedDb = c.get('trackedDb');
       const reservation = c.get('writeReservation');
       const reqEnv: Env = trackedDb ? { ...c.env, DB: trackedDb } : c.env;
-      const { services } = createContainer(reqEnv);
+      const { services } = createContainer(reqEnv, undefined, c.get('sharedSettings'));
 
       let validated: ValidatedChatRequest;
       let rawModelRequested: string | null = null;
@@ -177,6 +184,7 @@ export function createGatewayRoutes(options?: GatewayRouteOptions): Hono<{
         writeBudget: services.writeBudget,
         reservation,
         trackedDb,
+        preloadedPolicy: c.get('preloadedPolicy'),
         heartbeatIntervalMs: options?.heartbeatIntervalMs,
         leaseExtensionMs: options?.leaseExtensionMs,
         heartbeatTimeoutMs: options?.heartbeatTimeoutMs,

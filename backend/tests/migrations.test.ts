@@ -31,6 +31,8 @@ describe('D1 Migrations & Constraints', () => {
         'settings',
         'd1_write_budget_daily',
         'd1_write_reservations',
+        'accounts',
+        'model_account_eligibility',
       ]),
     );
 
@@ -40,6 +42,7 @@ describe('D1 Migrations & Constraints', () => {
     expect(policy).not.toBeNull();
     expect(policy?.request_timeout_ms).toBe(60000);
     expect(policy?.free_only).toBe(1);
+    expect(policy?.max_per_provider_attempts).toBe(1);
 
     const platformReq = await db
       .prepare("SELECT value_json FROM settings WHERE key = 'platform.max_request_duration_ms'")

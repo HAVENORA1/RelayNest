@@ -138,6 +138,10 @@ export const TABLE_INDEX_SPECS: Record<string, TableIndexSpec> = {
       ['provider_id', 'enabled'],
     ],
   },
+  model_account_eligibility: {
+    insertWritesPerRow: 3, // 1 table + 1 PK(model_id, account_id) autoindex + 1 idx_mae_account
+    indexedColumnSets: [['model_id', 'account_id'], ['account_id']],
+  },
   fallback_groups: {
     insertWritesPerRow: 4,
     indexedColumnSets: [['id'], ['public_id'], ['enabled']],
@@ -225,6 +229,7 @@ export function estimatePhysicalWritesForStatement(input: {
   changes: number;
   metaRowsWritten?: number;
   returningFirstRow?: Record<string, unknown> | null;
+  accountsSchemaActive?: boolean;
 }): number {
   const changes = Math.max(0, Number.isFinite(input.changes) ? input.changes : 0);
   if (changes === 0) {
@@ -241,7 +246,13 @@ export function estimatePhysicalWritesForStatement(input: {
     return Math.max(changes, Number(input.metaRowsWritten ?? 0));
   }
 
-  let estimatedPerRow = spec.insertWritesPerRow;
+  const useAccounts = input.accountsSchemaActive ?? true;
+  const fullRowWrites =
+    useAccounts && spec.withAccountsInsertWritesPerRow !== undefined
+      ? spec.withAccountsInsertWritesPerRow
+      : spec.insertWritesPerRow;
+
+  let estimatedPerRow = fullRowWrites;
 
   if (op === 'update') {
     const updatedCols = extractSetColumns(input.sql);
@@ -254,16 +265,16 @@ export function estimatePhysicalWritesForStatement(input: {
       }
       estimatedPerRow = 1 + impactedIndexes;
     } else {
-      estimatedPerRow = spec.insertWritesPerRow;
+      estimatedPerRow = fullRowWrites;
     }
   } else if (op === 'upsert') {
     // Distinguish cold INSERT vs warm DO UPDATE cleanly when known without undercounting
     if (table === 'rate_limit_windows' && input.returningFirstRow && 'count' in input.returningFirstRow) {
       const cnt = Number(input.returningFirstRow.count ?? 0);
-      estimatedPerRow = cnt === 1 ? spec.insertWritesPerRow : (spec.upsertWarmWritesPerRow ?? 1);
+      estimatedPerRow = cnt === 1 ? fullRowWrites : (spec.upsertWarmWritesPerRow ?? 1);
     } else {
       // Conservative upper bound unless caller already has higher Cloudflare meta.rows_written
-      estimatedPerRow = spec.insertWritesPerRow;
+      estimatedPerRow = fullRowWrites;
     }
   }
 
@@ -287,18 +298,21 @@ export function computeGatewayWorstCaseReservation(input: {
 }): number {
   const attempts = Math.max(0, Math.min(5, Math.floor(input.maxAttempts)));
   const quotaMax = Math.max(0, input.quotaMetricsMax ?? 2);
+  const useAccounts = input.accountsSchemaActive ?? true;
   const reserveCost = 6; // 3 d1_write_reservations + up to 3 d1_write_budget_daily (cold seed + update)
   const reconcileCost = 3; // 2 d1_write_reservations + 1 d1_write_budget_daily
+  const streamHb = input.isStreaming
+    ? computeMaxHeartbeatWrites(input.streamMaxDurationMs, input.heartbeatIntervalMs)
+    : 0;
 
   if (input.stage >= 98) {
-    // Stage 98: Rate limit (max 6) + ledger Reserve/Reconcile only; 0 alerts, 0 usage telemetry
-    return 6 + reserveCost + reconcileCost;
+    // Stage 98: Rate limit (max 6) + ledger Reserve/Reconcile (+ SSE stream heartbeats if streaming)
+    return 6 + streamHb + reserveCost + reconcileCost;
   }
 
   if (input.stage >= 95) {
     // Stage 95: Aggregate-only safety mode + effective max 1 attempt (RL 6 + usage_daily 5 + up to 1 alert/fallback)
-    const dailyMax = input.accountsSchemaActive ? 5 : 3;
-    const streamHb = input.isStreaming ? computeMaxHeartbeatWrites(input.streamMaxDurationMs, input.heartbeatIntervalMs) : 0;
+    const dailyMax = useAccounts ? 5 : 3;
     return 6 + dailyMax + 4 + streamHb + reserveCost + reconcileCost;
   }
 
@@ -312,15 +326,19 @@ export function computeGatewayWorstCaseReservation(input: {
 
   // Envelope: gw: cold(3) + gw_daily: cold(3) + rotation_state cold(2) + client touch(0..1) + gateway_requests(4)
   const envelopeMax = 3 + 3 + 2 + (includeQuotasAndTouches ? 1 : 0) + 4;
-  // Failed attempt max: current 0001..0004 (21: usage_events 7 + usage_daily 3 + cred 2 + prov 1 + 2 alerts 8), or 27 with accounts
-  const failAttemptMax = input.accountsSchemaActive ? 27 : 21;
-  // Winning attempt max: usage_events + usage_daily + recoveries + optional touches + optional quotas/alerts
-  const baseWin = (input.accountsSchemaActive ? 8 : 7) + (input.accountsSchemaActive ? 5 : 3) + (input.accountsSchemaActive ? 5 : 3);
+  // Failed attempt max: 21 pre-0005 vs 27 with accounts + probe lease + account indexes
+  const failAttemptMax = useAccounts ? 27 : 21;
+  // Winning attempt max (38 with 0005 accounts, M=2, stage<75):
+  // usage_events(8) + usage_daily(5) + recoveries(5) + half-open probe lease(2) + touches(2) + quotas(8) + alerts(8) = 38
+  const baseWin =
+    (useAccounts ? 8 : 7) +
+    (useAccounts ? 5 : 3) +
+    (useAccounts ? 5 : 3) +
+    (useAccounts ? 2 : 0);
   const winExtras = includeQuotasAndTouches
-    ? (input.accountsSchemaActive ? 2 : 1) + quotaMax * (input.accountsSchemaActive ? 4 : 3) + quotaMax * 4
+    ? (useAccounts ? 2 : 1) + quotaMax * (useAccounts ? 4 : 3) + quotaMax * 4
     : 0;
   const winAttemptMax = baseWin + winExtras;
-  const streamHb = input.isStreaming ? computeMaxHeartbeatWrites(input.streamMaxDurationMs, input.heartbeatIntervalMs) : 0;
 
   return (
     envelopeMax +

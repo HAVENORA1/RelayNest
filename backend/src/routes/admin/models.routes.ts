@@ -4,6 +4,7 @@ import { createContainer } from '../../container';
 import { readBoundedJsonBody } from '../../middleware/validation.middleware';
 import {
   ModelCreateSchema,
+  ModelEligibleAccountsUpdateSchema,
   ModelUpdateSchema,
   parseStrictBody,
 } from '../../schemas/admin.schema';
@@ -37,6 +38,15 @@ export function createAdminModelsRoutes(): Hono<{
     const raw = await readBoundedJsonBody(c.req.raw, limit);
     const input = parseStrictBody(ModelUpdateSchema, raw);
     const updated = await services.models.update(c.req.param('id'), input);
+    return c.json({ data: updated }, 200);
+  });
+
+  router.put('/models/:id/eligible-accounts', async (c) => {
+    const { services } = createContainer(c.env);
+    const limit = await services.settings.getNumber('admin.body_limit_bytes', 262_144);
+    const raw = await readBoundedJsonBody(c.req.raw, limit);
+    const input = parseStrictBody(ModelEligibleAccountsUpdateSchema, raw);
+    const updated = await services.models.updateEligibleAccounts(c.req.param('id'), input);
     return c.json({ data: updated }, 200);
   });
 

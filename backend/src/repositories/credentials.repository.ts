@@ -3,6 +3,7 @@ import type { HealthStatus } from '../types';
 export interface CredentialRow {
   id: string;
   provider_id: string;
+  account_id: string;
   label: string;
   encrypted_secret: string;
   encryption_key_version: number;
@@ -25,6 +26,28 @@ export class CredentialsRepository {
     const res = await this.db
       .prepare('SELECT * FROM credentials WHERE provider_id = ? ORDER BY created_at ASC, id ASC')
       .bind(providerId)
+      .all<CredentialRow>();
+    return res.results;
+  }
+
+  async listByAccount(accountId: string): Promise<CredentialRow[]> {
+    const res = await this.db
+      .prepare('SELECT * FROM credentials WHERE account_id = ? ORDER BY created_at ASC, id ASC')
+      .bind(accountId)
+      .all<CredentialRow>();
+    return res.results;
+  }
+
+  async listByAccounts(accountIds: string[]): Promise<CredentialRow[]> {
+    if (accountIds.length === 0) return [];
+    const placeholders = accountIds.map(() => '?').join(',');
+    const res = await this.db
+      .prepare(
+        `SELECT * FROM credentials
+         WHERE account_id IN (${placeholders})
+         ORDER BY created_at ASC, id ASC`,
+      )
+      .bind(...accountIds)
       .all<CredentialRow>();
     return res.results;
   }
@@ -75,14 +98,15 @@ export class CredentialsRepository {
     await this.db
       .prepare(
         `INSERT INTO credentials (
-          id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint,
+          id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint,
           enabled, health_status, cooldown_until, consecutive_failures, last_used_at,
           last_error_code, last_tested_at, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, NULL, NULL, ?, ?)`,
       )
       .bind(
         row.id,
         row.provider_id,
+        row.account_id,
         row.label,
         row.encrypted_secret,
         row.encryption_key_version,
@@ -97,17 +121,25 @@ export class CredentialsRepository {
 
   async updateMetadata(
     id: string,
-    patch: { label?: string; enabled?: number; health_status?: HealthStatus; cooldown_until?: number | null; updated_at: number },
+    patch: {
+      account_id?: string;
+      label?: string;
+      enabled?: number;
+      health_status?: HealthStatus;
+      cooldown_until?: number | null;
+      updated_at: number;
+    },
   ): Promise<void> {
     const existing = await this.findById(id);
     if (!existing) return;
     await this.db
       .prepare(
         `UPDATE credentials SET
-          label = ?, enabled = ?, health_status = ?, cooldown_until = ?, updated_at = ?
+          account_id = ?, label = ?, enabled = ?, health_status = ?, cooldown_until = ?, updated_at = ?
         WHERE id = ?`,
       )
       .bind(
+        patch.account_id ?? existing.account_id,
         patch.label ?? existing.label,
         patch.enabled ?? existing.enabled,
         patch.health_status ?? existing.health_status,
@@ -118,7 +150,7 @@ export class CredentialsRepository {
       .run();
   }
 
-  async updateHealth(
+  prepareUpdateHealthStatement(
     id: string,
     patch: {
       health_status: HealthStatus;
@@ -128,9 +160,9 @@ export class CredentialsRepository {
       last_tested_at?: number | null;
       updated_at: number;
     },
-  ): Promise<void> {
+  ): D1PreparedStatement {
     if (patch.last_tested_at !== undefined) {
-      await this.db
+      return this.db
         .prepare(
           `UPDATE credentials SET
             health_status = ?, cooldown_until = ?, consecutive_failures = ?,
@@ -145,36 +177,54 @@ export class CredentialsRepository {
           patch.last_tested_at,
           patch.updated_at,
           id,
-        )
-        .run();
-    } else {
-      await this.db
-        .prepare(
-          `UPDATE credentials SET
-            health_status = ?, cooldown_until = ?, consecutive_failures = ?,
-            last_error_code = ?, updated_at = ?
-          WHERE id = ?`,
-        )
-        .bind(
-          patch.health_status,
-          patch.cooldown_until,
-          patch.consecutive_failures,
-          patch.last_error_code,
-          patch.updated_at,
-          id,
-        )
-        .run();
+        );
     }
+    return this.db
+      .prepare(
+        `UPDATE credentials SET
+          health_status = ?, cooldown_until = ?, consecutive_failures = ?,
+          last_error_code = ?, updated_at = ?
+        WHERE id = ?`,
+      )
+      .bind(
+        patch.health_status,
+        patch.cooldown_until,
+        patch.consecutive_failures,
+        patch.last_error_code,
+        patch.updated_at,
+        id,
+      );
   }
 
-  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
-    await this.db
+  async updateHealth(
+    id: string,
+    patch: {
+      health_status: HealthStatus;
+      cooldown_until: number | null;
+      consecutive_failures: number;
+      last_error_code: string | null;
+      last_tested_at?: number | null;
+      updated_at: number;
+    },
+  ): Promise<void> {
+    await this.prepareUpdateHealthStatement(id, patch).run();
+  }
+
+  prepareTouchLastUsedThrottledStatement(
+    id: string,
+    now: number,
+    throttleMs = 3_600_000,
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
         `UPDATE credentials SET last_used_at = ?, updated_at = ?
          WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)`,
       )
-      .bind(now, now, id, now - throttleMs)
-      .run();
+      .bind(now, now, id, now - throttleMs);
+  }
+
+  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
+    await this.prepareTouchLastUsedThrottledStatement(id, now, throttleMs).run();
   }
 
   async delete(id: string): Promise<boolean> {
