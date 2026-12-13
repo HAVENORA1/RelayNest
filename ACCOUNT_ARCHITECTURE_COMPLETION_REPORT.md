@@ -18,7 +18,7 @@
 | **Stage 2** | `AccountService`, `ConnectionTestService` (9-case), guarded `DELETE`, CRUD APIs, Model eligibility | `5246cdf` | **Gate 2 PASS** (`pnpm typecheck` + 12 files, 59/59 Node tests) |
 | **Stage 3** | Account-first 3-tier routing fairness, half-open probe leases & fencing, `429`/`5xx` isolation & escalation, `GET /v1/models` parity | `187fd30` | **Gate 3 PASS** (`pnpm typecheck` + 13 files, 62/62 Node tests) |
 | **Stage 4** | Account usage/quotas attribution, D1 `db.batch()` budget compliance (`Metric A/B/C`), single-query request settings, Backup v2 export/import | `2351a5b` | **Gate 4 PASS** (`pnpm typecheck` + 14 files, 65/65 Node tests) |
-| **Stage 5** | `workerd` Account Architecture & `0005` smoke tests, doc alignment (`docs/{02,03,06,07}.md`, Account contract/migration/completion docs), Linux CI | *(pending Stage 5 commit)* | Node `pnpm typecheck` + `pnpm test` pending Stage 5 commit; Linux `workerd` (`RelayNest Backend CI`) pending feature-branch CI dispatch |
+| **Stage 5** | `workerd` Account Architecture & `0005` smoke tests, doc alignment (`docs/{02,03,06,07}.md`, Account contract/migration/completion docs), Linux CI | `50f3e20` / `dafd68c` | **Gate 5 PASS** (Linux CI Run `49080273124`: `typecheck` PASS, Node `14` files / `65` tests PASS, `workerd` `1` file / `5` tests PASS, Wrangler dry-run PASS) |
 
 ---
 
@@ -43,4 +43,9 @@ Executed at Stage 4 commit `2351a5bf674cdfc7c80e6d405329f3de910f3b8e`:
   - `accounts`, `model_account_eligibility`, `d1_write_budget_daily`, and `backup.schema_version = 2`
   - Real `workerd` SQLite `AccountsRepository.tryAcquireHalfOpenProbe`, lease expiry takeover, stale token rejection, and lease release
   - `SELF.fetch` HTTP verification of `/admin/v1/providers/:id/accounts`, `/admin/v1/accounts/:id/credentials`, `selected_accounts` model eligibility, guarded `409` delete, `GET /v1/models`, and `GET /admin/v1/backup/export` (`schema_version: 2`, `credential_restore_supported: false`)
-- **Linux CI Execution Status:** *Pending Stage 5 push to `feat/account-architecture` and `.github/workflows/backend-ci.yml` completion; exact Run ID and pass/fail counts will be recorded here once CI finishes.*
+- **Linux CI Execution Status (Verified):**
+  - **Run ID:** [`49080273124`](https://github.com/HAVENORA1/RelayNest/actions/runs/49080273124) (`workflow_dispatch` on `feat/account-architecture`, commit `dafd68c`)
+  - **`pnpm typecheck`:** PASS
+  - **`pnpm test` (Node / `node:sqlite`):** PASS — `14` test files, `65` tests passed (`0` failed, `0` skipped)
+  - **`pnpm test:workers` (`workerd`):** PASS — `1` test file (`tests/workers/workerd-smoke.test.ts`), `5` tests passed (`0` failed, `0` skipped)
+  - **`wrangler deploy --dry-run --outdir dist`:** PASS (`Total Upload: 703.12 KiB / gzip: 129.07 KiB`)
