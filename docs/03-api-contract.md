@@ -353,11 +353,11 @@ Auth: `Authorization: Bearer rna_...` on every request. Missing/invalid → `401
 | POST | `/providers/:id/test` | Cheap provider connection test (resolves optional `account_id` / `credential_id`) |
 | POST | `/providers/:id/reset-health` | Reset provider health & open circuit state |
 | GET | `/providers/:id/remote-models` | List provider's models when the API supports it |
-| GET | `/providers/:providerId/accounts` | List accounts under a provider with safe rollups (`credential_count`, `usable_credential_count`, `availability_reason`) |
+| GET | `/providers/:providerId/accounts` | List accounts under a provider with safe rollups (`credential_count`, `usable_credential_count`, `effective_availability`) |
 | POST | `/providers/:providerId/accounts` | Create provider account (unique label per provider) |
 | GET | `/accounts/:id` | Account detail + summary + credential count |
-| PATCH | `/accounts/:id` | Update account label/priority/enabled/notes |
-| DELETE | `/accounts/:id` | Guarded delete (`reassign_to_account_id`, `switch_selected_models_to_all`, `disable_selected_models`, `confirm_last_account`) |
+| PATCH | `/accounts/:id` | Update account `label`/`priority`/`enabled`/`owner_note` |
+| DELETE | `/accounts/:id` | Guarded delete (`reassign_to_account_id`, `transfer_model_eligibility`, `on_empty_model_eligibility`, `confirm_last_account`) |
 | POST | `/accounts/:id/test` | Explicit account-scoped connection test |
 | POST | `/accounts/:id/reset-health` | Reset account circuit/failure health & probe lease |
 | GET | `/accounts/:accountId/credentials` | List masked credentials belonging to an account |

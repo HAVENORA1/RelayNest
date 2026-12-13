@@ -40,9 +40,9 @@
 ## 3. Guarded Account Deletion Recovery Paths
 
 `DELETE /admin/v1/accounts/:id` (`AccountService.delete`) handles four safety conditions inside a single `db.batch()`:
-1. **Last-account guard:** Requires `?confirm_last_account=1` when deleting the sole remaining account of an enabled provider (`409 conflict` otherwise).
-2. **Restricted credentials:** Blocks deletion (`409 conflict`) if credentials remain attached unless `?reassign_to_account_id=<target>` moves them atomically inside the same batch to a target account on the same provider.
-3. **`selected_accounts` eligibility guard:** Blocks if the deletion would leave any model in `'selected_accounts'` mode with zero eligible accounts (`409 conflict`) unless `?switch_selected_models_to_all=1` or `?disable_selected_models=1` is explicitly supplied.
+1. **Last-account guard:** Requires `?confirm_last_account=true` when deleting the sole remaining account of an enabled provider (`409 conflict` otherwise).
+2. **Restricted credentials:** Blocks deletion (`409 conflict`) if credentials remain attached unless `?reassign_to_account_id=<target>` moves them atomically inside the same batch to a target account on the same provider (optionally preserving selected-model eligibility via `?transfer_model_eligibility=true`).
+3. **`selected_accounts` eligibility guard:** Blocks if the deletion would leave any model in `'selected_accounts'` mode with zero eligible accounts (`409 conflict`) unless `?on_empty_model_eligibility=switch_to_all_accounts` or `?on_empty_model_eligibility=disable_models` (or `transfer_model_eligibility=true` with `reassign_to_account_id`) is explicitly supplied.
 4. **Concurrency & rollback discrimination:** Catches SQLite trigger aborts (`malformed JSON` / constraint errors), re-validates target account existence/provider (`422` if stale cross-provider target) vs atomic conflict (`409`), leaving zero partial mutations on rollback.
 
 ---

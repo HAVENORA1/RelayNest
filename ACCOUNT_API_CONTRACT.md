@@ -25,7 +25,17 @@ Returned on list/detail endpoints (`GET /admin/v1/providers/:providerId/accounts
 - `last_failure_at`: `number | null`
 - `last_used_at`: `number | null`
 - `last_error_code`: `string | null`
-- `notes`: `string | null`
+- `owner_note`: `string | null`
+- `priority`: `number` (default `100`, lower = higher priority)
+- `enabled`: `boolean` (`true | false`)
+- `health_status`: `'healthy' | 'cooldown' | 'degraded' | 'invalid' | 'unknown'`
+- `consecutive_failures`: `number`
+- `circuit_open_until`: `number | null`
+- `half_open_probe_expires_at`: `number | null`
+- `last_failure_at`: `number | null`
+- `last_used_at`: `number | null`
+- `last_error_code`: `string | null`
+- `last_health_check_at`: `number | null`
 - `created_at`: `number`
 - `updated_at`: `number`
 
@@ -34,8 +44,10 @@ Returned on list/detail endpoints (`GET /admin/v1/providers/:providerId/accounts
 Derived by `AccountService` without exposing raw probe tokens or credential secrets:
 
 - `credential_count`: total credentials bound to the Account
+- `enabled_credential_count`: enabled credentials bound to the Account
 - `usable_credential_count`: credentials that are `enabled = 1`, `health_status != 'invalid'`, and `(cooldown_until IS NULL OR cooldown_until <= now)`
-- `availability_reason`: `'usable' | 'no_credentials' | 'all_credentials_disabled' | 'all_credentials_invalid' | 'cooldown' | 'disabled'`
+- `invalid_credential_count` / `cooldown_credential_count`: masked health summary counts
+- `effective_availability`: `'usable' | 'no_credentials' | 'all_credentials_disabled' | 'all_credentials_invalid' | 'cooldown' | 'disabled'`
 
 **Secret & lease hygiene:**
 - `accounts.half_open_probe_token` and `accounts.half_open_probe_expires_at` are internal coordination columns and are never included in API responses, exports, or structured logs.
@@ -49,11 +61,11 @@ All endpoints require `Authorization: Bearer <admin-token>` under `/admin/v1`.
 
 | Method | Path | Purpose | Key Rules / Response |
 |---|---|---|---|
-| `GET` | `/providers/:providerId/accounts` | List accounts for provider | Returns `200` with rollups & `availability_reason`; `404` if provider missing |
-| `POST` | `/providers/:providerId/accounts` | Create account | Body: `{ label, priority?, enabled?, notes? }`; `409 conflict` / `account_label_conflict` on duplicate `(provider_id, label)`; clears `models:public:v1` KV cache |
-| `GET` | `/accounts/:id` | Get single account | Includes safe rollups + availability reason |
-| `PATCH` | `/accounts/:id` | Update account | Body: `{ label?, priority?, enabled?, notes? }`; `409` on label conflict; records audit event + busts KV cache |
-| `DELETE` | `/accounts/:id` | Guarded atomic account delete | Query params: `reassign_to_account_id?`, `switch_selected_models_to_all=1?`, `disable_selected_models=1?`, `confirm_last_account=1?`; enforces single-batch cleanup, `ON DELETE RESTRICT`, `selected_accounts` invariant triggers, and last-account protection (`409 conflict` vs `422 validation_failed`) |
+| `GET` | `/providers/:providerId/accounts` | List accounts for provider | Returns `200` with rollups & `effective_availability`; `404` if provider missing |
+| `POST` | `/providers/:providerId/accounts` | Create account | Body: `{ label, owner_note?, priority?, enabled? }`; `409 conflict` / `account_label_conflict` on duplicate `(provider_id, label)`; clears `models:public:v1` KV cache |
+| `GET` | `/accounts/:id` | Get single account | Includes safe rollups, `credentials[]`, and `eligible_model_ids[]` |
+| `PATCH` | `/accounts/:id` | Update account | Body: `{ label?, owner_note?, priority?, enabled?, reset_health? }`; `409` on label conflict; records audit event + busts KV cache |
+| `DELETE` | `/accounts/:id` | Guarded atomic account delete | Query params: `reassign_to_account_id?`, `transfer_model_eligibility=true|false?`, `on_empty_model_eligibility=switch_to_all_accounts|disable_models?`, `confirm_last_account=true|false?`; enforces single-batch cleanup, `ON DELETE RESTRICT`, `selected_accounts` invariant triggers, and last-account protection (`409 conflict` vs `422 validation_failed`) |
 | `POST` | `/accounts/:id/test` | Account-scoped connection test | Optional `{ credential_id? }`; validates `credential_id` belongs to `:id` (`422` otherwise) |
 | `POST` | `/accounts/:id/reset-health` | Reset account health | Clears `consecutive_failures`, `circuit_open_until`, `last_error_code`, and active half-open probe lease; sets `health_status = 'unknown'`; does **not** override `invalid` credentials automatically |
 | `GET` | `/accounts/:accountId/credentials` | List masked credentials in account | Returns masked credential metadata including `account_id` |
