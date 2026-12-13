@@ -363,8 +363,10 @@ export const SettingsUpdateSchema = z
 
 export const BackupImportSchema = z
   .object({
-    schema_version: z.literal(1),
+    schema_version: z.union([z.literal(1), z.literal(2)]),
     exported_at: z.number().int().optional(),
+    credential_restore_supported: z.boolean().optional(),
+    warnings: z.array(z.string()).optional(),
     providers: z
       .array(
         z
@@ -381,6 +383,20 @@ export const BackupImportSchema = z
             priority: z.number().int().min(1).max(10_000),
             timeout_ms: z.number().int().min(1000).max(120_000),
             fallback_enabled: z.number().int().min(0).max(1),
+          })
+          .strict(),
+      )
+      .optional(),
+    accounts: z
+      .array(
+        z
+          .object({
+            id: z.string().min(1),
+            provider_id: z.string().min(1),
+            label: z.string().trim().min(1).max(80),
+            owner_note: z.string().trim().max(256).nullable().optional(),
+            priority: z.number().int().min(1).max(10_000).optional(),
+            enabled: z.number().int().min(0).max(1),
           })
           .strict(),
       )
@@ -410,10 +426,21 @@ export const BackupImportSchema = z
             display_name: z.string().min(1).max(120),
             cost_class: CostClassSchema,
             enabled: z.number().int().min(0).max(1),
+            eligibility_mode: EligibilityModeSchema.optional(),
             capabilities_json: z.string(),
             context_length: z.number().int().positive().nullable().optional(),
             max_output_tokens: z.number().int().positive().nullable().optional(),
             metadata_json: z.string().optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    model_account_eligibility: z
+      .array(
+        z
+          .object({
+            model_id: z.string().min(1),
+            account_id: z.string().min(1),
           })
           .strict(),
       )
@@ -433,4 +460,22 @@ export const BackupImportSchema = z
       )
       .optional(),
   })
-  .strict();
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.schema_version === 1) {
+      if (val.accounts && val.accounts.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['accounts'],
+          message: 'accounts array is only supported in schema_version 2 backups.',
+        });
+      }
+      if (val.model_account_eligibility && val.model_account_eligibility.length > 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['model_account_eligibility'],
+          message: 'model_account_eligibility is only supported in schema_version 2 backups.',
+        });
+      }
+    }
+  });

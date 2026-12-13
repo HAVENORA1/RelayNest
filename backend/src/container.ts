@@ -89,6 +89,7 @@ export interface AppContainer {
 export function createContainer(
   env: Env,
   preAuthLimiter: InMemoryIpLimiter = sharedPreAuthAdminLimiter,
+  sharedSettings?: SettingsService,
 ): AppContainer {
   const providersRepo = new ProvidersRepository(env.DB);
   const accountsRepo = new AccountsRepository(env.DB);
@@ -107,14 +108,14 @@ export function createContainer(
   const encryption = new EncryptionService(env);
   const auth = new AuthService(keysRepo);
   const audit = new AuditService(auditRepo);
-  const settings = new SettingsService(settingsRepo);
+  const settings = sharedSettings ?? new SettingsService(settingsRepo);
   const alerts = new AlertsService(alertsRepo, settings);
   const writeBudget = new WriteBudgetService(writeBudgetRepo, usageRepo, settings, alerts);
   const rateLimit = new RateLimitService(rateLimitRepo, settings, preAuthLimiter);
   const health = new HealthService(env.DB, settingsRepo);
   const shouldShedTelemetry = (): Promise<boolean> => writeBudget.shouldShedTelemetry();
 
-  const quotas = new QuotaService(usageRepo, credentialsRepo, alerts, shouldShedTelemetry);
+  const quotas = new QuotaService(usageRepo, credentialsRepo, alerts, shouldShedTelemetry, env.DB);
   const usage = new UsageService(usageRepo);
   const hosting = new HostingMetricsService(usageRepo, settings, env, preAuthLimiter);
   const routing = new RoutingService(
@@ -135,6 +136,7 @@ export function createContainer(
     credentialsRepo,
     alerts,
     env,
+    env.DB,
   );
   const execution = new ExecutionService(
     routing,
@@ -198,6 +200,7 @@ export function createContainer(
   const backup = new BackupService(
     env.DB,
     providersRepo,
+    accountsRepo,
     groupsRepo,
     modelsRepo,
     routingRepo,

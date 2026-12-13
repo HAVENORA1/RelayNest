@@ -1,4 +1,6 @@
 import type { WriteBudgetReservationHandle } from './services/write-budget.service';
+import type { SettingsService } from './services/settings.service';
+import type { RoutingPolicyRow } from './repositories/routing.repository';
 import type { TrackedD1Database } from './utils/tracked-d1';
 
 export interface RateLimitBinding {
@@ -32,6 +34,8 @@ export interface AppVariables {
   isAdmin?: boolean;
   trackedDb?: TrackedD1Database;
   writeReservation?: WriteBudgetReservationHandle;
+  sharedSettings?: SettingsService;
+  preloadedPolicy?: RoutingPolicyRow;
   rateLimitInfo?: {
     limit: number;
     remaining: number;

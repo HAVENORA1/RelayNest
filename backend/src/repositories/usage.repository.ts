@@ -71,8 +71,8 @@ export interface HostingMetricRow {
 export class UsageRepository {
   constructor(private readonly db: D1Database) {}
 
-  async insertGatewayRequest(row: GatewayRequestRow): Promise<void> {
-    await this.db
+  prepareInsertGatewayRequestStatement(row: GatewayRequestRow): D1PreparedStatement {
+    return this.db
       .prepare(
         `INSERT INTO gateway_requests (
           id, client_id, model_requested, model_resolved, status,
@@ -90,16 +90,19 @@ export class UsageRepository {
         row.error_code,
         row.duration_ms,
         row.created_at,
-      )
-      .run();
+      );
   }
 
-  async recordAttemptAndDaily(
+  async insertGatewayRequest(row: GatewayRequestRow): Promise<void> {
+    await this.prepareInsertGatewayRequestStatement(row).run();
+  }
+
+  prepareRecordAttemptStatements(
     event: UsageEventRow,
     dailyDate: string,
     isRateLimit: boolean,
     options?: { skipEventInsert?: boolean },
-  ): Promise<void> {
+  ): D1PreparedStatement[] {
     const isSuccess = event.status === 'success' ? 1 : 0;
     const isFailure = event.status === 'error' ? 1 : 0;
     const rateLimitInc = isRateLimit ? 1 : 0;
@@ -112,86 +115,103 @@ export class UsageRepository {
     const estOut = event.token_source === 'estimated' ? event.output_tokens ?? 0 : 0;
     const estTot = event.token_source === 'estimated' ? event.total_tokens ?? 0 : 0;
 
-    const insertEvent = this.db
-      .prepare(
-        `INSERT INTO usage_events (
-          id, request_id, attempt_no, client_id, provider_id, account_id, credential_id,
-          model_group_public_id, model_upstream_id, status, http_status, error_code,
-          retryable, input_tokens, output_tokens, total_tokens, token_source,
-          duration_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        event.id,
-        event.request_id,
-        event.attempt_no,
-        event.client_id,
-        event.provider_id,
-        event.account_id ?? null,
-        event.credential_id,
-        event.model_group_public_id,
-        event.model_upstream_id,
-        event.status,
-        event.http_status,
-        event.error_code,
-        event.retryable,
-        event.input_tokens,
-        event.output_tokens,
-        event.total_tokens,
-        event.token_source,
-        event.duration_ms,
-        event.created_at,
+    const stmts: D1PreparedStatement[] = [];
+    if (!options?.skipEventInsert) {
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO usage_events (
+              id, request_id, attempt_no, client_id, provider_id, account_id, credential_id,
+              model_group_public_id, model_upstream_id, status, http_status, error_code,
+              retryable, input_tokens, output_tokens, total_tokens, token_source,
+              duration_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .bind(
+            event.id,
+            event.request_id,
+            event.attempt_no,
+            event.client_id,
+            event.provider_id,
+            event.account_id ?? null,
+            event.credential_id,
+            event.model_group_public_id,
+            event.model_upstream_id,
+            event.status,
+            event.http_status,
+            event.error_code,
+            event.retryable,
+            event.input_tokens,
+            event.output_tokens,
+            event.total_tokens,
+            event.token_source,
+            event.duration_ms,
+            event.created_at,
+          ),
       );
+    }
 
     if (event.provider_id && event.credential_id) {
       const accountId = event.account_id ?? null;
       const accountBucket = accountId ?? '__legacy_unknown__';
-      const upsertDaily = this.db
-        .prepare(
-          `INSERT INTO usage_daily (
-            date, provider_id, account_id, account_bucket, credential_id, attempts_count, success_count,
-            failure_count, provider_rate_limit_count,
-            provider_input_tokens, provider_output_tokens, provider_total_tokens,
-            estimated_input_tokens, estimated_output_tokens, estimated_total_tokens,
-            updated_at
-          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(date, provider_id, account_bucket, credential_id) DO UPDATE SET
-            attempts_count            = attempts_count + 1,
-            success_count             = success_count + excluded.success_count,
-            failure_count             = failure_count + excluded.failure_count,
-            provider_rate_limit_count = provider_rate_limit_count + excluded.provider_rate_limit_count,
-            provider_input_tokens     = provider_input_tokens + excluded.provider_input_tokens,
-            provider_output_tokens    = provider_output_tokens + excluded.provider_output_tokens,
-            provider_total_tokens     = provider_total_tokens + excluded.provider_total_tokens,
-            estimated_input_tokens    = estimated_input_tokens + excluded.estimated_input_tokens,
-            estimated_output_tokens   = estimated_output_tokens + excluded.estimated_output_tokens,
-            estimated_total_tokens    = estimated_total_tokens + excluded.estimated_total_tokens,
-            updated_at                = excluded.updated_at`,
-        )
-        .bind(
-          dailyDate,
-          event.provider_id,
-          accountId,
-          accountBucket,
-          event.credential_id,
-          isSuccess,
-          isFailure,
-          rateLimitInc,
-          provIn,
-          provOut,
-          provTot,
-          estIn,
-          estOut,
-          estTot,
-          event.created_at,
-        );
-      if (options?.skipEventInsert) {
-        await upsertDaily.run();
-      } else {
-        await this.db.batch([insertEvent, upsertDaily]);
-      }
-    } else if (!options?.skipEventInsert) {
-      await insertEvent.run();
+      stmts.push(
+        this.db
+          .prepare(
+            `INSERT INTO usage_daily (
+              date, provider_id, account_id, account_bucket, credential_id, attempts_count, success_count,
+              failure_count, provider_rate_limit_count,
+              provider_input_tokens, provider_output_tokens, provider_total_tokens,
+              estimated_input_tokens, estimated_output_tokens, estimated_total_tokens,
+              updated_at
+            ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(date, provider_id, account_bucket, credential_id) DO UPDATE SET
+              attempts_count            = attempts_count + 1,
+              success_count             = success_count + excluded.success_count,
+              failure_count             = failure_count + excluded.failure_count,
+              provider_rate_limit_count = provider_rate_limit_count + excluded.provider_rate_limit_count,
+              provider_input_tokens     = provider_input_tokens + excluded.provider_input_tokens,
+              provider_output_tokens    = provider_output_tokens + excluded.provider_output_tokens,
+              provider_total_tokens     = provider_total_tokens + excluded.provider_total_tokens,
+              estimated_input_tokens    = estimated_input_tokens + excluded.estimated_input_tokens,
+              estimated_output_tokens   = estimated_output_tokens + excluded.estimated_output_tokens,
+              estimated_total_tokens    = estimated_total_tokens + excluded.estimated_total_tokens,
+              updated_at                = excluded.updated_at`,
+          )
+          .bind(
+            dailyDate,
+            event.provider_id,
+            accountId,
+            accountBucket,
+            event.credential_id,
+            isSuccess,
+            isFailure,
+            rateLimitInc,
+            provIn,
+            provOut,
+            provTot,
+            estIn,
+            estOut,
+            estTot,
+            event.created_at,
+          ),
+      );
+    }
+
+    return stmts;
+  }
+
+  async recordAttemptAndDaily(
+    event: UsageEventRow,
+    dailyDate: string,
+    isRateLimit: boolean,
+    options?: { skipEventInsert?: boolean },
+  ): Promise<void> {
+    const stmts = this.prepareRecordAttemptStatements(event, dailyDate, isRateLimit, options);
+    if (stmts.length === 0) return;
+    if (stmts.length === 1) {
+      await stmts[0]!.run();
+    } else {
+      await this.db.batch(stmts);
     }
   }
 
@@ -229,36 +249,17 @@ export class UsageRepository {
     return map;
   }
 
-  async getTodayGatewaySummary(startOfDayMs: number): Promise<{
-    gatewayRequests: number;
-    latestRequestAt: number | null;
-  }> {
-    const row = await this.db
+  private prepareTodayGatewaySummaryStmt(startOfDayMs: number): D1PreparedStatement {
+    return this.db
       .prepare(
         `SELECT COUNT(*) AS cnt, MAX(created_at) AS latest_at
          FROM gateway_requests WHERE created_at >= ?`,
       )
-      .bind(startOfDayMs)
-      .first<{ cnt: number; latest_at: number | null }>();
-    return {
-      gatewayRequests: Number(row?.cnt ?? 0),
-      latestRequestAt: row?.latest_at ? Number(row.latest_at) : null,
-    };
+      .bind(startOfDayMs);
   }
 
-  async getTodayAttemptSummary(dateStr: string): Promise<{
-    attempts: number;
-    success: number;
-    failure: number;
-    providerInputTokens: number;
-    providerOutputTokens: number;
-    providerTotalTokens: number;
-    estimatedInputTokens: number;
-    estimatedOutputTokens: number;
-    estimatedTotalTokens: number;
-    latestUpdatedAt: number | null;
-  }> {
-    const row = await this.db
+  private prepareTodayAttemptSummaryStmt(dateStr: string): D1PreparedStatement {
+    return this.db
       .prepare(
         `SELECT
           COALESCE(SUM(attempts_count), 0) AS attempts,
@@ -273,9 +274,17 @@ export class UsageRepository {
           MAX(updated_at) AS latest_at
          FROM usage_daily WHERE date = ?`,
       )
-      .bind(dateStr)
-      .first<Record<string, number | null>>();
+      .bind(dateStr);
+  }
 
+  private mapTodayGatewayRow(row: { cnt?: number; latest_at?: number | null } | null) {
+    return {
+      gatewayRequests: Number(row?.cnt ?? 0),
+      latestRequestAt: row?.latest_at ? Number(row.latest_at) : null,
+    };
+  }
+
+  private mapTodayAttemptRow(row: Record<string, number | null> | null) {
     return {
       attempts: Number(row?.attempts ?? 0),
       success: Number(row?.success ?? 0),
@@ -287,6 +296,49 @@ export class UsageRepository {
       estimatedOutputTokens: Number(row?.est_out ?? 0),
       estimatedTotalTokens: Number(row?.est_tot ?? 0),
       latestUpdatedAt: row?.latest_at ? Number(row.latest_at) : null,
+    };
+  }
+
+  async getTodayGatewaySummary(startOfDayMs: number): Promise<{
+    gatewayRequests: number;
+    latestRequestAt: number | null;
+  }> {
+    const row = await this.prepareTodayGatewaySummaryStmt(startOfDayMs).first<{
+      cnt: number;
+      latest_at: number | null;
+    }>();
+    return this.mapTodayGatewayRow(row);
+  }
+
+  async getTodayAttemptSummary(dateStr: string): Promise<{
+    attempts: number;
+    success: number;
+    failure: number;
+    providerInputTokens: number;
+    providerOutputTokens: number;
+    providerTotalTokens: number;
+    estimatedInputTokens: number;
+    estimatedOutputTokens: number;
+    estimatedTotalTokens: number;
+    latestUpdatedAt: number | null;
+  }> {
+    const row = await this.prepareTodayAttemptSummaryStmt(dateStr).first<Record<string, number | null>>();
+    return this.mapTodayAttemptRow(row);
+  }
+
+  /**
+   * Loads both daily gateway and attempt summaries in a single D1 db.batch() call.
+   */
+  async getTodayGatewayAndAttemptSummary(startOfDayMs: number, dateStr: string) {
+    const res = await this.db.batch([
+      this.prepareTodayGatewaySummaryStmt(startOfDayMs),
+      this.prepareTodayAttemptSummaryStmt(dateStr),
+    ]);
+    const gwRow = (res[0]?.results?.[0] as { cnt?: number; latest_at?: number | null } | undefined) ?? null;
+    const attRow = (res[1]?.results?.[0] as Record<string, number | null> | undefined) ?? null;
+    return {
+      gateway: this.mapTodayGatewayRow(gwRow),
+      attempts: this.mapTodayAttemptRow(attRow),
     };
   }
 
@@ -386,9 +438,34 @@ export class UsageRepository {
   }
 
   async summarizeUsage(
-    groupBy: 'provider' | 'model' | 'credential' | 'day',
+    groupBy: 'provider' | 'account' | 'model' | 'credential' | 'day',
     sinceMs?: number,
   ): Promise<Array<Record<string, unknown>>> {
+    if (groupBy === 'account') {
+      const sinceDate = sinceMs !== undefined ? utcDateString(sinceMs) : undefined;
+      const whereClause = sinceDate !== undefined ? 'WHERE date >= ?' : '';
+      const stmt = this.db.prepare(
+        `SELECT account_id,
+                CASE WHEN account_id IS NULL THEN 'legacy_unattributed' ELSE 'attributed' END AS attribution_status,
+                SUM(attempts_count) AS attempts_count,
+                SUM(success_count) AS success_count,
+                SUM(failure_count) AS failure_count,
+                SUM(provider_rate_limit_count) AS provider_rate_limit_count,
+                SUM(provider_input_tokens) AS provider_input_tokens,
+                SUM(provider_output_tokens) AS provider_output_tokens,
+                SUM(provider_total_tokens) AS provider_total_tokens,
+                SUM(estimated_input_tokens) AS estimated_input_tokens,
+                SUM(estimated_output_tokens) AS estimated_output_tokens,
+                SUM(estimated_total_tokens) AS estimated_total_tokens
+         FROM usage_daily
+         ${whereClause}
+         GROUP BY account_id
+         ORDER BY attempts_count DESC, account_id ASC`,
+      );
+      const res = sinceDate !== undefined ? await stmt.bind(sinceDate).all() : await stmt.all();
+      return res.results;
+    }
+
     if (groupBy === 'day' || groupBy === 'provider' || groupBy === 'credential') {
       const col =
         groupBy === 'day' ? 'date' : groupBy === 'provider' ? 'provider_id' : 'credential_id';
@@ -448,6 +525,40 @@ export class UsageRepository {
       )
       .bind(credentialId, metric)
       .first<QuotaSnapshotRow>();
+  }
+
+  prepareInsertQuotaSnapshotIfNotThrottledStatement(
+    row: QuotaSnapshotRow,
+    throttleMs = 60_000,
+  ): D1PreparedStatement {
+    return this.db
+      .prepare(
+        `INSERT INTO quota_snapshots (
+          id, provider_id, account_id, credential_id, metric, period,
+          limit_value, remaining_value, reset_at, source, observed_at
+        )
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        WHERE NOT EXISTS (
+          SELECT 1 FROM quota_snapshots
+          WHERE credential_id = ? AND metric = ? AND observed_at > ?
+        )`,
+      )
+      .bind(
+        row.id,
+        row.provider_id,
+        row.account_id ?? null,
+        row.credential_id,
+        row.metric,
+        row.period,
+        row.limit_value,
+        row.remaining_value,
+        row.reset_at,
+        row.source,
+        row.observed_at,
+        row.credential_id,
+        row.metric,
+        row.observed_at - throttleMs,
+      );
   }
 
   async insertQuotaSnapshotThrottled(row: QuotaSnapshotRow, throttleMs = 60_000): Promise<boolean> {

@@ -23,43 +23,76 @@ export interface PlatformLimitSetting {
 }
 
 export class SettingsService {
-  constructor(private readonly settingsRepo: SettingsRepository) {}
+  private allCachePromise: Promise<Record<string, unknown>> | null = null;
+  private readonly enableRequestCache: boolean;
+
+  constructor(
+    private readonly settingsRepo: SettingsRepository,
+    options?: { enableRequestCache?: boolean },
+  ) {
+    this.enableRequestCache = options?.enableRequestCache ?? false;
+  }
+
+  invalidateCache(): void {
+    this.allCachePromise = null;
+  }
 
   async getAll(): Promise<Record<string, unknown>> {
-    const rows = await this.settingsRepo.listAll();
-    const result: Record<string, unknown> = {};
-    for (const row of rows) {
-      try {
-        result[row.key] = JSON.parse(row.value_json);
-      } catch {
-        result[row.key] = row.value_json;
+    const loadFresh = async (): Promise<Record<string, unknown>> => {
+      const rows = await this.settingsRepo.listAll();
+      const result: Record<string, unknown> = {};
+      for (const row of rows) {
+        try {
+          result[row.key] = JSON.parse(row.value_json);
+        } catch {
+          result[row.key] = row.value_json;
+        }
       }
+      return result;
+    };
+
+    if (!this.enableRequestCache) {
+      return loadFresh();
     }
-    return result;
+    if (!this.allCachePromise) {
+      this.allCachePromise = loadFresh().catch((err) => {
+        this.allCachePromise = null;
+        throw err;
+      });
+    }
+    return this.allCachePromise;
+  }
+
+  private async getCachedValue<T>(key: string, fallback: T): Promise<T> {
+    if (!this.enableRequestCache) {
+      return this.settingsRepo.getJson<T>(key, fallback);
+    }
+    const all = await this.getAll();
+    return Object.prototype.hasOwnProperty.call(all, key) ? (all[key] as T) : fallback;
   }
 
   async getNumber(key: string, fallback: number): Promise<number> {
-    const val = await this.settingsRepo.getJson<unknown>(key, fallback);
+    const val = await this.getCachedValue<unknown>(key, fallback);
     return typeof val === 'number' && Number.isFinite(val) ? val : fallback;
   }
 
   async getOptionalPositiveNumber(key: string): Promise<number | null> {
-    const val = await this.settingsRepo.getJson<unknown>(key, null);
+    const val = await this.getCachedValue<unknown>(key, null);
     return typeof val === 'number' && Number.isFinite(val) && val > 0 ? val : null;
   }
 
   async getBoolean(key: string, fallback: boolean): Promise<boolean> {
-    const val = await this.settingsRepo.getJson<unknown>(key, fallback);
+    const val = await this.getCachedValue<unknown>(key, fallback);
     return typeof val === 'boolean' ? val : fallback;
   }
 
   async getStringArray(key: string): Promise<string[]> {
-    const val = await this.settingsRepo.getJson<unknown>(key, []);
+    const val = await this.getCachedValue<unknown>(key, []);
     return Array.isArray(val) ? val.filter((x): x is string => typeof x === 'string') : [];
   }
 
   async getAlertThresholds(): Promise<AlertThresholds> {
-    return this.settingsRepo.getJson<AlertThresholds>('alerts.thresholds', {
+    return this.getCachedValue<AlertThresholds>('alerts.thresholds', {
       notice: 70,
       warning: 80,
       critical: 90,
@@ -69,7 +102,7 @@ export class SettingsService {
   }
 
   async getVerifiedPlatformRequestCapMs(): Promise<number | null> {
-    const setting = await this.settingsRepo.getJson<PlatformLimitSetting | null>(
+    const setting = await this.getCachedValue<PlatformLimitSetting | null>(
       'platform.max_request_duration_ms',
       null,
     );
@@ -80,7 +113,7 @@ export class SettingsService {
   }
 
   async getVerifiedPlatformStreamCapMs(): Promise<number | null> {
-    const setting = await this.settingsRepo.getJson<PlatformLimitSetting | null>(
+    const setting = await this.getCachedValue<PlatformLimitSetting | null>(
       'platform.max_stream_duration_ms',
       null,
     );
@@ -110,6 +143,7 @@ export class SettingsService {
       entries.map(([key, value]) => ({ key, value })),
       now,
     );
+    this.invalidateCache();
     return this.getAll();
   }
 

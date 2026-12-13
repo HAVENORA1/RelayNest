@@ -109,13 +109,20 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
     return { bundle, gwKey };
   }
 
-  it('models physical index B-tree write amplification across all 12 tables and separates metrics cleanly', () => {
-    // 1. usage_events INSERT = 1 table + 1 PK + 5 secondary = 7 physical writes (even when sqliteChanges = 1)
+  it('models physical index B-tree write amplification across all tables and separates metrics cleanly', () => {
+    // 1. usage_events INSERT = 1 table + 1 PK + 6 secondary (w/ idx_usage_events_account_time) = 8 physical writes
     expect(
       estimatePhysicalWritesForStatement({
-        sql: "INSERT INTO usage_events (id, request_id, attempt_no, client_id, provider_id, credential_id, model_group_public_id, model_upstream_id, status, created_at) VALUES ('u1','r1',1,'c','p','k','g','m','success',1)",
+        sql: "INSERT INTO usage_events (id, request_id, attempt_no, client_id, provider_id, account_id, credential_id, model_group_public_id, model_upstream_id, status, created_at) VALUES ('u1','r1',1,'c','p','a','k','g','m','success',1)",
         changes: 1,
         metaRowsWritten: 1, // mock SQLite reports logical changes = 1
+      }),
+    ).toBe(8);
+    expect(
+      estimatePhysicalWritesForStatement({
+        sql: "INSERT INTO usage_events (id) VALUES ('u1')",
+        changes: 1,
+        accountsSchemaActive: false,
       }),
     ).toBe(7);
 
@@ -137,10 +144,11 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
       }),
     ).toBe(1);
 
-    // 3. gateway_requests(4), alert_events(4), quota_snapshots(3), rotation_state(2), d1_write_budget_daily(2 cold / 1 warm)
+    // 3. gateway_requests(4), alert_events(4), quota_snapshots(4 w/ accounts, 3 legacy), model_account_eligibility(3), rotation_state(2), d1_write_budget_daily(1 warm)
     expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO gateway_requests (id) VALUES (?)', changes: 1 })).toBe(4);
     expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO alert_events (id) VALUES (?)', changes: 1 })).toBe(4);
-    expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO quota_snapshots (id) VALUES (?)', changes: 1 })).toBe(3);
+    expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO quota_snapshots (id) VALUES (?)', changes: 1 })).toBe(4);
+    expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO model_account_eligibility (model_id, account_id, created_at) VALUES (?, ?, ?)', changes: 1 })).toBe(3);
     expect(estimatePhysicalWritesForStatement({ sql: 'INSERT INTO rotation_state (scope) VALUES (?)', changes: 1 })).toBe(2);
     expect(estimatePhysicalWritesForStatement({ sql: 'UPDATE d1_write_budget_daily SET reserved_writes = 0, updated_at = 1 WHERE utc_date = ?', changes: 1 })).toBe(1);
 
@@ -206,8 +214,17 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
       streamMaxDurationMs: 600_000,
       heartbeatIntervalMs: 60_000,
     });
-    expect(boundN1).toBeGreaterThanOrEqual(45);
-    expect(boundN5).toBeGreaterThanOrEqual(120);
+    expect(boundN1).toBe(60); // 13 env + 38 winAttemptMax + 9 ledger
+    expect(boundN5).toBe(168); // 13 env + 4*27 + 38 winAttemptMax + 9 ledger
+    expect(
+      computeGatewayWorstCaseReservation({
+        maxAttempts: 1,
+        stage: 98,
+        isStreaming: true,
+        streamMaxDurationMs: 600_000,
+        heartbeatIntervalMs: 60_000,
+      }),
+    ).toBe(37); // 6 RL + 22 streamHb + 9 ledger
   });
 
   it('A & B: handles normal reservation/reconciliation and multiple concurrent requests cleanly', async () => {
@@ -1418,9 +1435,9 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
       expect(after.sqlStatements).toBe(0);
       expect(after.reportedMetaRowsWritten).toBe(0);
       expect(after.sqliteChanges).toBe(0);
-      // SELECT adds 0; usage_events(7) + usage_daily(3) = 10 physical writes
-      expect(after.estimatedPhysicalWrites).toBe(10);
-      expect(after.effectivePhysicalWrites).toBe(10);
+      // SELECT adds 0; usage_events(8) + usage_daily(5) = 13 physical writes under 0005 schema
+      expect(after.estimatedPhysicalWrites).toBe(13);
+      expect(after.effectivePhysicalWrites).toBe(13);
     }
 
     // 2. Confirmed rolled-back / pre-execution errors (constraints, SQLite errors, D1_TYPE_ERROR, cause chain) add 0 writes
@@ -1498,8 +1515,9 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
       now: Date.parse('2099-12-13T12:00:01.000Z'),
     });
     const dailyAmbig = await repos.writeBudget.getDailyStatus(today);
-    // Reserve(min 5) + batch uncertain(10) + reconcile(3) = 18; MUST NOT add extra failureSafetyMargin(6) -> 24
+    // Reserve(6) + batch uncertain(usage_events=8 + usage_daily=5 -> 13) + reconcile(3) = 22;
+    // MUST NOT double-count extra failureSafetyMargin(6) -> 28
     expect(dailyAmbig?.reserved_writes).toBe(0);
-    expect(dailyAmbig?.estimated_writes).toBe(rsvHandle.reserveEstimatedWrites + 10 + 3);
+    expect(dailyAmbig?.estimated_writes).toBe(rsvHandle.reserveEstimatedWrites + 13 + 3);
   });
 });

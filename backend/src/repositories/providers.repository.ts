@@ -117,7 +117,7 @@ export class ProvidersRepository {
       .run();
   }
 
-  async recordFailureAtomic(
+  prepareRecordFailureAtomicStatement(
     id: string,
     input: {
       now: number;
@@ -127,16 +127,11 @@ export class ProvidersRepository {
       maxCircuitCooldownMs: number;
       errorCode: string;
     },
-  ): Promise<{
-    consecutive_failures: number;
-    circuit_open_until: number | null;
-    health_status: HealthStatus;
-    opened_circuit: boolean;
-  } | null> {
+  ): D1PreparedStatement {
     const doubleDuration = Math.min(input.maxCircuitCooldownMs, input.circuitCooldownMs * 2);
     const baseDuration = Math.min(input.maxCircuitCooldownMs, input.circuitCooldownMs);
 
-    const row = await this.db
+    return this.db
       .prepare(
         `UPDATE providers
          SET
@@ -182,12 +177,30 @@ export class ProvidersRepository {
         input.windowMs,
         input.threshold,
         id,
-      )
-      .first<{
-        consecutive_failures: number;
-        circuit_open_until: number | null;
-        health_status: HealthStatus;
-      }>();
+      );
+  }
+
+  async recordFailureAtomic(
+    id: string,
+    input: {
+      now: number;
+      windowMs: number;
+      threshold: number;
+      circuitCooldownMs: number;
+      maxCircuitCooldownMs: number;
+      errorCode: string;
+    },
+  ): Promise<{
+    consecutive_failures: number;
+    circuit_open_until: number | null;
+    health_status: HealthStatus;
+    opened_circuit: boolean;
+  } | null> {
+    const row = await this.prepareRecordFailureAtomicStatement(id, input).first<{
+      consecutive_failures: number;
+      circuit_open_until: number | null;
+      health_status: HealthStatus;
+    }>();
 
     if (!row) return null;
     return {
@@ -198,8 +211,30 @@ export class ProvidersRepository {
     };
   }
 
-  async resetHealthOnSuccess(id: string, now: number): Promise<void> {
-    await this.db
+  prepareResetHealthOnSuccessStatement(
+    id: string,
+    now: number,
+    requireAccountProbe?: { accountId: string; probeToken: string },
+  ): D1PreparedStatement {
+    if (requireAccountProbe) {
+      return this.db
+        .prepare(
+          `UPDATE providers SET
+            health_status = 'healthy',
+            consecutive_failures = 0,
+            circuit_open_until = NULL,
+            last_error_code = NULL,
+            last_failure_at = NULL,
+            updated_at = ?
+          WHERE id = ?
+            AND EXISTS (
+              SELECT 1 FROM accounts a
+              WHERE a.id = ? AND a.half_open_probe_token = ?
+            )`,
+        )
+        .bind(now, id, requireAccountProbe.accountId, requireAccountProbe.probeToken);
+    }
+    return this.db
       .prepare(
         `UPDATE providers SET
           health_status = 'healthy',
@@ -210,8 +245,11 @@ export class ProvidersRepository {
           updated_at = ?
         WHERE id = ?`,
       )
-      .bind(now, id)
-      .run();
+      .bind(now, id);
+  }
+
+  async resetHealthOnSuccess(id: string, now: number): Promise<void> {
+    await this.prepareResetHealthOnSuccessStatement(id, now).run();
   }
 
   async resetHealthManual(id: string, now: number): Promise<void> {

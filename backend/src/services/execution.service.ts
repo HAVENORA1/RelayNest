@@ -2,6 +2,7 @@ import type { Env } from '../types';
 import type { NormalizedProviderError } from '../adapters/adapter.interface';
 import { KeysRepository } from '../repositories/keys.repository';
 import { AccountsRepository } from '../repositories/accounts.repository';
+import type { RoutingPolicyRow } from '../repositories/routing.repository';
 import { RoutingService, type ResolvedCandidate } from './routing.service';
 import { FallbackService } from './fallback.service';
 import { EncryptionService } from './encryption.service';
@@ -61,6 +62,7 @@ export class ExecutionService {
     writeBudget?: WriteBudgetService;
     reservation?: WriteBudgetReservationHandle;
     trackedDb?: TrackedD1Database;
+    preloadedPolicy?: RoutingPolicyRow;
     heartbeatIntervalMs?: number;
     leaseExtensionMs?: number;
     heartbeatTimeoutMs?: number;
@@ -76,6 +78,12 @@ export class ExecutionService {
           shedUsageEventsAndSuccessRequests: false,
           shedAllNonCriticalWrites: false,
         };
+    const buildAttemptStatements = (event: UsageEventRow, isRateLimit: boolean): D1PreparedStatement[] => {
+      if (stageFlags.shedAllNonCriticalWrites) return [];
+      return this.usageService.prepareAttemptStatements(event, isRateLimit, {
+        skipEventInsert: stageFlags.shedUsageEventsAndSuccessRequests,
+      });
+    };
     const recordAttemptShedAware = async (event: UsageEventRow, isRateLimit: boolean) => {
       if (stageFlags.shedAllNonCriticalWrites) return;
       await this.usageService.recordAttemptBestEffort(event, isRateLimit, {
@@ -87,9 +95,49 @@ export class ExecutionService {
       if (stageFlags.shedUsageEventsAndSuccessRequests && row.status === 'success') return;
       await this.usageService.recordGatewayRequestBestEffort(row);
     };
+    const commitWinningOutcomeBatch = async (params: {
+      candidate: ResolvedCandidate;
+      endNow: number;
+      activeProbeToken?: string;
+      attemptEvent: UsageEventRow;
+      gatewayRow: GatewayRequestRow;
+    }) => {
+      const healthStmts = this.fallbackService.prepareSuccessStatements(
+        params.candidate,
+        params.endNow,
+        params.activeProbeToken,
+      );
+      if (!stageFlags.shedQuotasAndTouches) {
+        healthStmts.push(
+          this.keysRepo.prepareTouchLastUsedThrottledStatement(clientId, params.endNow),
+        );
+      }
+      const usageStmts: D1PreparedStatement[] = [
+        ...buildAttemptStatements(params.attemptEvent, false),
+        ...(stageFlags.shedAllNonCriticalWrites ||
+        (stageFlags.shedUsageEventsAndSuccessRequests && params.gatewayRow.status === 'success')
+          ? []
+          : [this.usageService.prepareGatewayRequestStatement(params.gatewayRow)]),
+      ];
+      try {
+        await this.env.DB.batch([...healthStmts, ...usageStmts]);
+      } catch {
+        // Fallback: commit health updates first if usage/gateway telemetry fails
+        await this.fallbackService.recordSuccess(
+          params.candidate,
+          params.endNow,
+          params.activeProbeToken,
+        );
+        if (!stageFlags.shedQuotasAndTouches) {
+          await this.keysRepo.touchLastUsedThrottled(clientId, params.endNow).catch(() => {});
+        }
+        await recordAttemptShedAware(params.attemptEvent, false);
+        await recordGatewayShedAware(params.gatewayRow);
+      }
+    };
 
     try {
-      const policy = await this.routingService.getActivePolicy();
+      const policy = input.preloadedPolicy ?? (await this.routingService.getActivePolicy());
       const [
         platformRequestCap,
         platformStreamCap,
@@ -307,38 +355,41 @@ export class ExecutionService {
 
             sawOnlyAuthErrors = false;
             lastError = normalizedErr;
+            const failEndNow = nowMs();
+            const attemptEvent: UsageEventRow = {
+              id: `usg_${crypto.randomUUID()}`,
+              request_id: requestId,
+              attempt_no: attempts,
+              client_id: clientId,
+              provider_id: candidate.member.provider_id,
+              account_id: candidate.account.id,
+              credential_id: candidate.credential.id,
+              model_group_public_id: candidate.member.public_id,
+              model_upstream_id: candidate.member.upstream_model_id,
+              status: 'error',
+              http_status: normalizedErr.httpStatus,
+              error_code: normalizedErr.providerCode ?? 'network_error',
+              retryable: 1,
+              input_tokens: null,
+              output_tokens: null,
+              total_tokens: null,
+              token_source: 'unavailable',
+              duration_ms: failEndNow - attemptStart,
+              created_at: failEndNow,
+            };
             await this.fallbackService.recordFailure(
               candidate,
               normalizedErr,
               policy,
-              nowMs(),
+              failEndNow,
               activeProbeToken,
+              {
+                stmts: buildAttemptStatements(attemptEvent, false),
+                requestId,
+                attemptNo: attempts,
+              },
             );
             probeSettled = true;
-            await recordAttemptShedAware(
-              {
-                id: `usg_${crypto.randomUUID()}`,
-                request_id: requestId,
-                attempt_no: attempts,
-                client_id: clientId,
-                provider_id: candidate.member.provider_id,
-                account_id: candidate.account.id,
-                credential_id: candidate.credential.id,
-                model_group_public_id: candidate.member.public_id,
-                model_upstream_id: candidate.member.upstream_model_id,
-                status: 'error',
-                http_status: normalizedErr.httpStatus,
-                error_code: normalizedErr.providerCode ?? 'network_error',
-                retryable: 1,
-                input_tokens: null,
-                output_tokens: null,
-                total_tokens: null,
-                token_source: 'unavailable',
-                duration_ms: nowMs() - attemptStart,
-                created_at: nowMs(),
-              },
-              false,
-            );
             if (isOverallDeadline) {
               throw new RelayNestError({
                 httpStatus: 504,
@@ -408,39 +459,42 @@ export class ExecutionService {
             }
             lastError = classified;
             const isRateLimit = response.status === 429 || classified.providerCode === 'rate_limited' || classified.providerCode === 'RESOURCE_EXHAUSTED';
+            const errEndNow = nowMs();
+            const attemptEvent: UsageEventRow = {
+              id: `usg_${crypto.randomUUID()}`,
+              request_id: requestId,
+              attempt_no: attempts,
+              client_id: clientId,
+              provider_id: candidate.member.provider_id,
+              account_id: candidate.account.id,
+              credential_id: candidate.credential.id,
+              model_group_public_id: candidate.member.public_id,
+              model_upstream_id: candidate.member.upstream_model_id,
+              status: 'error',
+              http_status: classified.httpStatus,
+              error_code: classified.providerCode ?? `http_${response.status}`,
+              retryable: classified.retryable ? 1 : 0,
+              input_tokens: null,
+              output_tokens: null,
+              total_tokens: null,
+              token_source: 'unavailable',
+              duration_ms: errEndNow - attemptStart,
+              created_at: errEndNow,
+            };
 
             await this.fallbackService.recordFailure(
               candidate,
               classified,
               policy,
-              nowMs(),
+              errEndNow,
               activeProbeToken,
+              {
+                stmts: buildAttemptStatements(attemptEvent, isRateLimit),
+                requestId,
+                attemptNo: attempts,
+              },
             );
             probeSettled = true;
-            await recordAttemptShedAware(
-              {
-                id: `usg_${crypto.randomUUID()}`,
-                request_id: requestId,
-                attempt_no: attempts,
-                client_id: clientId,
-                provider_id: candidate.member.provider_id,
-                account_id: candidate.account.id,
-                credential_id: candidate.credential.id,
-                model_group_public_id: candidate.member.public_id,
-                model_upstream_id: candidate.member.upstream_model_id,
-                status: 'error',
-                http_status: classified.httpStatus,
-                error_code: classified.providerCode ?? `http_${response.status}`,
-                retryable: classified.retryable ? 1 : 0,
-                input_tokens: null,
-                output_tokens: null,
-                total_tokens: null,
-                token_source: 'unavailable',
-                duration_ms: nowMs() - attemptStart,
-                created_at: nowMs(),
-              },
-              isRateLimit,
-            );
 
             if (!classified.retryable) {
               throw new RelayNestError({
@@ -505,38 +559,41 @@ export class ExecutionService {
               };
               sawOnlyAuthErrors = false;
               lastError = streamErr;
+              const initErrNow = nowMs();
+              const attemptEvent: UsageEventRow = {
+                id: `usg_${crypto.randomUUID()}`,
+                request_id: requestId,
+                attempt_no: attempts,
+                client_id: clientId,
+                provider_id: candidate.member.provider_id,
+                account_id: candidate.account.id,
+                credential_id: candidate.credential.id,
+                model_group_public_id: candidate.member.public_id,
+                model_upstream_id: candidate.member.upstream_model_id,
+                status: 'error',
+                http_status: 502,
+                error_code: 'stream_init_failed',
+                retryable: 1,
+                input_tokens: null,
+                output_tokens: null,
+                total_tokens: null,
+                token_source: 'unavailable',
+                duration_ms: initErrNow - attemptStart,
+                created_at: initErrNow,
+              };
               await this.fallbackService.recordFailure(
                 candidate,
                 streamErr,
                 policy,
-                nowMs(),
+                initErrNow,
                 activeProbeToken,
+                {
+                  stmts: buildAttemptStatements(attemptEvent, false),
+                  requestId,
+                  attemptNo: attempts,
+                },
               );
               probeSettled = true;
-              await recordAttemptShedAware(
-                {
-                  id: `usg_${crypto.randomUUID()}`,
-                  request_id: requestId,
-                  attempt_no: attempts,
-                  client_id: clientId,
-                  provider_id: candidate.member.provider_id,
-                  account_id: candidate.account.id,
-                  credential_id: candidate.credential.id,
-                  model_group_public_id: candidate.member.public_id,
-                  model_upstream_id: candidate.member.upstream_model_id,
-                  status: 'error',
-                  http_status: 502,
-                  error_code: 'stream_init_failed',
-                  retryable: 1,
-                  input_tokens: null,
-                  output_tokens: null,
-                  total_tokens: null,
-                  token_source: 'unavailable',
-                  duration_ms: nowMs() - attemptStart,
-                  created_at: nowMs(),
-                },
-                false,
-              );
               continue;
             }
 
@@ -859,65 +916,56 @@ export class ExecutionService {
             };
             sawOnlyAuthErrors = false;
             lastError = parseNorm;
+            const parseErrNow = nowMs();
+            const attemptEvent: UsageEventRow = {
+              id: `usg_${crypto.randomUUID()}`,
+              request_id: requestId,
+              attempt_no: attempts,
+              client_id: clientId,
+              provider_id: candidate.member.provider_id,
+              account_id: candidate.account.id,
+              credential_id: candidate.credential.id,
+              model_group_public_id: candidate.member.public_id,
+              model_upstream_id: candidate.member.upstream_model_id,
+              status: 'error',
+              http_status: 502,
+              error_code: 'malformed_response',
+              retryable: 1,
+              input_tokens: null,
+              output_tokens: null,
+              total_tokens: null,
+              token_source: 'unavailable',
+              duration_ms: parseErrNow - attemptStart,
+              created_at: parseErrNow,
+            };
             await this.fallbackService.recordFailure(
               candidate,
               parseNorm,
               policy,
-              nowMs(),
+              parseErrNow,
               activeProbeToken,
+              {
+                stmts: buildAttemptStatements(attemptEvent, false),
+                requestId,
+                attemptNo: attempts,
+              },
             );
             probeSettled = true;
-            await recordAttemptShedAware(
-              {
-                id: `usg_${crypto.randomUUID()}`,
-                request_id: requestId,
-                attempt_no: attempts,
-                client_id: clientId,
-                provider_id: candidate.member.provider_id,
-                account_id: candidate.account.id,
-                credential_id: candidate.credential.id,
-                model_group_public_id: candidate.member.public_id,
-                model_upstream_id: candidate.member.upstream_model_id,
-                status: 'error',
-                http_status: 502,
-                error_code: 'malformed_response',
-                retryable: 1,
-                input_tokens: null,
-                output_tokens: null,
-                total_tokens: null,
-                token_source: 'unavailable',
-                duration_ms: nowMs() - attemptStart,
-                created_at: nowMs(),
-              },
-              false,
-            );
             continue;
           }
 
           const endNow = nowMs();
-          await this.fallbackService.recordSuccess(candidate, endNow, activeProbeToken);
-          probeSettled = true;
-          if (!stageFlags.shedQuotasAndTouches) {
-            await this.keysRepo.touchLastUsedThrottled(clientId, endNow).catch(() => {});
-          }
-
-          if (!stageFlags.shedQuotasAndTouches && parsedResult.quotaSnapshots && parsedResult.quotaSnapshots.length > 0) {
-            await this.quotaService.saveSnapshots(
-              candidate.member.provider_id,
-              candidate.credential.id,
-              parsedResult.quotaSnapshots,
-              candidate.account.id,
-            );
-          }
-
           const assistantText = parsedResult.choices.map((c) => c.content).join('');
           const provUsage = parsedResult.usage;
           const estIn = !provUsage && tokenEstimationEnabled ? estimateInputTokens(req.messages) : null;
           const estOut = !provUsage && tokenEstimationEnabled ? estimateTokensFromText(assistantText) : null;
           const estTot = estIn !== null && estOut !== null ? estIn + estOut : null;
 
-          await recordAttemptShedAware(
-            {
+          await commitWinningOutcomeBatch({
+            candidate,
+            endNow,
+            activeProbeToken,
+            attemptEvent: {
               id: `usg_${crypto.randomUUID()}`,
               request_id: requestId,
               attempt_no: attempts,
@@ -942,21 +990,29 @@ export class ExecutionService {
               duration_ms: endNow - attemptStart,
               created_at: endNow,
             },
-            false,
-          );
-
-          await recordGatewayShedAware({
-            id: requestId,
-            client_id: clientId,
-            model_requested: req.model,
-            model_resolved: candidate.member.public_id,
-            status: 'success',
-            http_status: 200,
-            attempts,
-            error_code: null,
-            duration_ms: endNow - requestStartMs,
-            created_at: endNow,
+            gatewayRow: {
+              id: requestId,
+              client_id: clientId,
+              model_requested: req.model,
+              model_resolved: candidate.member.public_id,
+              status: 'success',
+              http_status: 200,
+              attempts,
+              error_code: null,
+              duration_ms: endNow - requestStartMs,
+              created_at: endNow,
+            },
           });
+          probeSettled = true;
+
+          if (!stageFlags.shedQuotasAndTouches && parsedResult.quotaSnapshots && parsedResult.quotaSnapshots.length > 0) {
+            await this.quotaService.saveSnapshots(
+              candidate.member.provider_id,
+              candidate.credential.id,
+              parsedResult.quotaSnapshots,
+              candidate.account.id,
+            );
+          }
 
           const completionId = `chatcmpl-rn_${requestId.replace(/^req_/, '').slice(0, 24)}`;
           const responseBody: Record<string, unknown> = {

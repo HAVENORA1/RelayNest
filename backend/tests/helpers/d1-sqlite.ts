@@ -4,6 +4,7 @@ import path from 'node:path';
 
 export interface WriteStats {
   totalChanges: number;
+  apiCalls: number;
   statementsExecuted: number;
   byOperation: {
     select: number;
@@ -38,6 +39,7 @@ export class SqliteD1Database implements D1Database {
   private readonly appliedMigrations = new Set<string>();
   stats: WriteStats = {
     totalChanges: 0,
+    apiCalls: 0,
     statementsExecuted: 0,
     byOperation: { select: 0, insert: 0, update: 0, delete: 0, other: 0 },
     history: [],
@@ -51,6 +53,7 @@ export class SqliteD1Database implements D1Database {
   resetStats(): void {
     this.stats = {
       totalChanges: 0,
+      apiCalls: 0,
       statementsExecuted: 0,
       byOperation: { select: 0, insert: 0, update: 0, delete: 0, other: 0 },
       history: [],
@@ -91,9 +94,14 @@ export class SqliteD1Database implements D1Database {
     }
   }
 
+  private inBatch = false;
+
   private recordExecution(sql: string, changes: number): void {
     const kind = classifySql(sql);
     this.stats.statementsExecuted += 1;
+    if (!this.inBatch) {
+      this.stats.apiCalls += 1;
+    }
     this.stats.byOperation[kind] += 1;
     this.stats.totalChanges += changes;
     this.stats.history.push({ sql: sql.replace(/\s+/g, ' ').trim().slice(0, 120), changes });
@@ -106,6 +114,9 @@ export class SqliteD1Database implements D1Database {
   async batch<T = unknown>(statements: D1PreparedStatement[]): Promise<D1Result<T>[]> {
     this.assertAvailable('BATCH');
     const runTx = async (): Promise<D1Result<T>[]> => {
+      this.stats.apiCalls += 1;
+      const prevInBatch = this.inBatch;
+      this.inBatch = true;
       this.db.exec('BEGIN IMMEDIATE;');
       try {
         const results: D1Result<T>[] = [];
@@ -122,6 +133,8 @@ export class SqliteD1Database implements D1Database {
           // ignore rollback error
         }
         throw err;
+      } finally {
+        this.inBatch = prevInBatch;
       }
     };
 

@@ -475,12 +475,12 @@ export class AccountsRepository {
     };
   }
 
-  async getCircuitCapableCounts(
+  prepareCircuitCapableCountsStatement(
     providerId: string,
     excludedAccountId: string,
     now: number,
-  ): Promise<{ totalCapable: number; intactSiblings: number }> {
-    const row = await this.db
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
         `SELECT
            COUNT(*) AS total_capable,
@@ -499,8 +499,19 @@ export class AccountsRepository {
                AND c.health_status != 'invalid'
            )`,
       )
-      .bind(excludedAccountId, now, providerId)
-      .first<{ total_capable: number; intact_siblings: number }>();
+      .bind(excludedAccountId, now, providerId);
+  }
+
+  async getCircuitCapableCounts(
+    providerId: string,
+    excludedAccountId: string,
+    now: number,
+  ): Promise<{ totalCapable: number; intactSiblings: number }> {
+    const row = await this.prepareCircuitCapableCountsStatement(
+      providerId,
+      excludedAccountId,
+      now,
+    ).first<{ total_capable: number; intact_siblings: number }>();
 
     return {
       totalCapable: Number(row?.total_capable ?? 0),

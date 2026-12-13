@@ -150,7 +150,7 @@ export class CredentialsRepository {
       .run();
   }
 
-  async updateHealth(
+  prepareUpdateHealthStatement(
     id: string,
     patch: {
       health_status: HealthStatus;
@@ -160,9 +160,9 @@ export class CredentialsRepository {
       last_tested_at?: number | null;
       updated_at: number;
     },
-  ): Promise<void> {
+  ): D1PreparedStatement {
     if (patch.last_tested_at !== undefined) {
-      await this.db
+      return this.db
         .prepare(
           `UPDATE credentials SET
             health_status = ?, cooldown_until = ?, consecutive_failures = ?,
@@ -177,36 +177,54 @@ export class CredentialsRepository {
           patch.last_tested_at,
           patch.updated_at,
           id,
-        )
-        .run();
-    } else {
-      await this.db
-        .prepare(
-          `UPDATE credentials SET
-            health_status = ?, cooldown_until = ?, consecutive_failures = ?,
-            last_error_code = ?, updated_at = ?
-          WHERE id = ?`,
-        )
-        .bind(
-          patch.health_status,
-          patch.cooldown_until,
-          patch.consecutive_failures,
-          patch.last_error_code,
-          patch.updated_at,
-          id,
-        )
-        .run();
+        );
     }
+    return this.db
+      .prepare(
+        `UPDATE credentials SET
+          health_status = ?, cooldown_until = ?, consecutive_failures = ?,
+          last_error_code = ?, updated_at = ?
+        WHERE id = ?`,
+      )
+      .bind(
+        patch.health_status,
+        patch.cooldown_until,
+        patch.consecutive_failures,
+        patch.last_error_code,
+        patch.updated_at,
+        id,
+      );
   }
 
-  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
-    await this.db
+  async updateHealth(
+    id: string,
+    patch: {
+      health_status: HealthStatus;
+      cooldown_until: number | null;
+      consecutive_failures: number;
+      last_error_code: string | null;
+      last_tested_at?: number | null;
+      updated_at: number;
+    },
+  ): Promise<void> {
+    await this.prepareUpdateHealthStatement(id, patch).run();
+  }
+
+  prepareTouchLastUsedThrottledStatement(
+    id: string,
+    now: number,
+    throttleMs = 3_600_000,
+  ): D1PreparedStatement {
+    return this.db
       .prepare(
         `UPDATE credentials SET last_used_at = ?, updated_at = ?
          WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)`,
       )
-      .bind(now, now, id, now - throttleMs)
-      .run();
+      .bind(now, now, id, now - throttleMs);
+  }
+
+  async touchLastUsedThrottled(id: string, now: number, throttleMs = 3_600_000): Promise<void> {
+    await this.prepareTouchLastUsedThrottledStatement(id, now, throttleMs).run();
   }
 
   async delete(id: string): Promise<boolean> {

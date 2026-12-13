@@ -338,7 +338,8 @@ describe('Rate Limiting, KV Cache, D1 Write Budget, Hosting Truth & Cron Retenti
           bundle.ctx,
         );
         expect(okRes.status).toBe(200);
-        // Account-aware Metric B (totalChanges): single-account failure adds 1 account mutation per attempt (+ optional throttled touch)
+        // Metric A (D1 API calls) <= 25 (<50 Free limit) and Metric B (totalChanges) bounded
+        expect(bundle.db.stats.apiCalls).toBeLessThanOrEqual(25);
         expect(bundle.db.stats.totalChanges).toBeLessThanOrEqual(2 + attemptsCount * 5 + 4);
       }
     }

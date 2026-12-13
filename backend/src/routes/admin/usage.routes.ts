@@ -5,7 +5,7 @@ import { parsePaginationQuery } from '../../middleware/validation.middleware';
 import type { GatewayRequestRow } from '../../repositories/usage.repository';
 import { RelayNestError } from '../../utils/errors';
 
-const VALID_GROUP_BY = new Set(['provider', 'model', 'credential', 'day']);
+const VALID_GROUP_BY = new Set(['provider', 'account', 'model', 'credential', 'day']);
 const VALID_REQUEST_STATUSES = new Set<GatewayRequestRow['status']>([
   'success',
   'client_error',
@@ -39,11 +39,11 @@ export function createAdminUsageRoutes(): Hono<{
   router.get('/usage/summary', async (c) => {
     const { services } = createContainer(c.env);
     const groupByRaw = c.req.query('group_by') ?? 'provider';
-    if (!VALID_GROUP_BY.has(groupByRaw)) {
+      if (!VALID_GROUP_BY.has(groupByRaw)) {
       throw new RelayNestError({
         httpStatus: 422,
         code: 'validation_failed',
-        message: 'group_by must be one of: provider, model, credential, day.',
+        message: 'group_by must be one of: provider, account, model, credential, day.',
         type: 'invalid_request_error',
         retryable: false,
         param: 'group_by',
@@ -53,7 +53,7 @@ export function createAdminUsageRoutes(): Hono<{
     const sinceMs = parseOptionalSinceMs(c.req.query('since'));
 
     const summary = await services.usage.summarize(
-      groupByRaw as 'provider' | 'model' | 'credential' | 'day',
+      groupByRaw as 'provider' | 'account' | 'model' | 'credential' | 'day',
       sinceMs,
     );
     return c.json({ data: summary }, 200);
