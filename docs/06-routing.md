@@ -75,15 +75,17 @@ A candidate (model row + provider + credential) must pass all:
 | 2 | Model enabled | `models.enabled = 1` |
 | 3 | Group enabled and requested | `fallback_groups.enabled = 1`; explicit `public_id` or `auto` |
 | 4 | Model is a member of the requested group | `models.group_id = fallback_groups.id` |
-| 5 | Credential enabled | `credentials.enabled = 1` |
-| 6 | Credential not cooling down | `cooldown_until IS NULL OR cooldown_until <= now` |
-| 7 | Credential health not invalid | `health_status != 'invalid'` |
-| 8 | Provider circuit not open | `circuit_open_until IS NULL OR circuit_open_until <= now` |
-| 9 | Free-only policy | if `free_only = 1`: `cost_class = 'free'` only (paid **and unknown** excluded) |
-| 10 | Group capability floor | model capabilities satisfy `fallback_groups.required_capabilities_json` |
-| 11 | Requested feature compatibility | effective capabilities (adapter ∩ model) cover text chat, every requested parameter, roles, and streaming if requested |
-| 12 | Output limit compatibility | if `max_tokens` (or normalized `max_completion_tokens`) is requested, `max_output_tokens` must be known and ≥ requested; unknown limit is ineligible |
-| 13 | Fallback eligibility (attempts ≥ 2) | `providers.fallback_enabled = 1` required when selecting a secondary fallback attempt (`attempts >= 1`); `fallback_enabled = 0` providers may serve attempt 1 (e.g. a pinned one-member group) only |
+| 5 | Account enabled & circuit closed (and not held by another Worker's active half-open probe lease) | `accounts.enabled = 1`, `accounts.health_status != 'invalid'`, `(circuit_open_until IS NULL OR circuit_open_until <= now)`, no unexpired foreign `half_open_probe_token` |
+| 6 | Model-account eligibility | `models.eligibility_mode = 'all_provider_accounts'` OR `(model_id, account_id)` exists in `model_account_eligibility` |
+| 7 | Credential enabled | `credentials.enabled = 1` |
+| 8 | Credential not cooling down | `cooldown_until IS NULL OR cooldown_until <= now` |
+| 9 | Credential health not invalid | `health_status != 'invalid'` |
+| 10 | Provider circuit not open | `circuit_open_until IS NULL OR circuit_open_until <= now` |
+| 11 | Free-only policy | if `free_only = 1`: `cost_class = 'free'` only (paid **and unknown** excluded) |
+| 12 | Group capability floor | model capabilities satisfy `fallback_groups.required_capabilities_json` |
+| 13 | Requested feature compatibility | effective capabilities (adapter ∩ model) cover text chat, every requested parameter, roles, and streaming if requested |
+| 14 | Output limit compatibility | if `max_tokens` (or normalized `max_completion_tokens`) is requested, `max_output_tokens` must be known and ≥ requested; unknown limit is ineligible |
+| 15 | Fallback eligibility (attempts ≥ 2) | `providers.fallback_enabled = 1` required when selecting a secondary fallback attempt (`attempts >= 1`); `fallback_enabled = 0` providers may serve attempt 1 (e.g. a pinned one-member group) only |
 
 Unknown/disabled values fail closed. Missing health data does not block a candidate (it is `unknown`, not `invalid`). Missing capability data **does** block the candidate: an unknown capability is treated as `false`.
 
@@ -130,7 +132,8 @@ Sum today's attempts from `usage_daily` per credential; pick the smallest, then 
 ### 4.4 `round_robin`
 
 - A `rotation_state` row per scope (`rr:<group_public_id>` or `rr:auto`) is incremented once per gateway request (only when this strategy is active).
-- Candidate = `index % candidates.length` after sorting by provider priority/id.
+- Candidate ordering uses **Account-first 3-tier fairness**: 1 primary slot per unique `account.id` is rotated/sorted ahead of intra-account secondary credentials/models so multi-credential Accounts never starve single-credential Accounts.
+- `per_provider_attempts` obeys `routing_policies.max_per_provider_attempts` (1–5), allowing healthy sibling Accounts on the same provider to fail over cleanly without evading quota rules.
 - This is a distribution policy, not a quota multiplier. It is never used to evade provider limits.
 
 ### 4.5 Manual selection and group reuse
@@ -209,24 +212,21 @@ Algorithm:
 
 ---
 
-## 7. Circuit breaker (provider level)
+## 7. Circuit breaker (Account-scoped + Provider-level escalation)
 
-State stored on `providers`:
+State stored on both `accounts` and `providers`:
 
-- `consecutive_failures`, `circuit_open_until`, `health_status`.
+- `consecutive_failures`, `circuit_open_until`, `health_status`, plus `accounts.half_open_probe_token` and `accounts.half_open_probe_expires_at` for exclusive half-open probing.
 
 Rules:
 
-1. Count retryable failures per provider within `circuit_window_seconds` (default 300 s).
-2. If `consecutive_failures >= circuit_failure_threshold` (default 5) → open circuit for `circuit_cooldown_seconds` (default 300 s), set `health_status = 'cooldown'`.
-3. While open, the provider is ineligible (unless it's the only candidate and the owner has not disabled it? **No** — fail closed; no hammering).
-4. After the deadline, allow one probe request:
-   - Success → reset failures, `health_status = 'healthy'`, close.
-   - Failure → reopen with doubled cooldown (bounded at 1 h).
-5. Any success resets `consecutive_failures`.
-6. Circuit state changes are logged to `audit_events`? No — they are operational events, recorded in `alert_events`/health fields, not audit (avoid write amplification). Dashboard shows current state.
-
-Credential-level health mirrors this with `consecutive_failures` and `cooldown_until`; invalid credentials require owner action (test/re-enable).
+1. Retryable provider/account failures (`5xx`, timeout, network error) increment the **Account** failure counter within `circuit_window_seconds` (default 300 s) without tripping sibling Accounts on the same provider.
+2. `429` rate limits and `401`/`403` authentication errors remain isolated to the failing Credential (or single Account when explicit), never escalating the Provider circuit.
+3. If an Account reaches `consecutive_failures >= circuit_failure_threshold` → open that Account's circuit (`circuit_open_until = now + circuit_cooldown_seconds`, `health_status = 'cooldown'`).
+4. **Provider-level circuit escalation:**
+   - Single-account provider (`total_capable_accounts <= 1`): Provider circuit mirrors the Account circuit.
+   - Multi-account provider (`total_capable_accounts >= 2`): Provider circuit opens ONLY when `intact_siblings === 0` (every circuit-capable Account on that provider is currently open/cooldown).
+5. **Half-open concurrency & token fencing:** When `circuit_open_until <= now`, `tryAcquireHalfOpenProbe()` grants a single time-bounded probe lease (`half_open_probe_token`, `half_open_probe_expires_at`) atomically; concurrent Workers seeing an active foreign lease skip/defer that Account without wasting upstream requests. Success resets Account + Provider health only if `half_open_probe_token` matches (`WHERE health_status != 'cooldown' OR half_open_probe_token = ?`); crash recovery reclaims expired leases; `401`/`429` releases the probe lease immediately so sibling credentials on the Account remain reachable.
 
 ---
 
