@@ -178,6 +178,15 @@ jobs:
             echo "ERROR: $HARNESS_SHA does not descend from immutable main ${EXPECTED_BACKEND_SHA}."
             exit 1
           fi
+          if [[ "${GITHUB_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            git -C harness fetch --no-tags origin "${GITHUB_SHA}"
+            EXEC_WF_BLOB=$(git -C harness rev-parse "${GITHUB_SHA}:.github/workflows/phase1b-staging-verify.yml")
+            HARNESS_WF_BLOB=$(git -C harness rev-parse "${HARNESS_SHA}:.github/workflows/phase1b-staging-verify.yml")
+            if [ "$EXEC_WF_BLOB" != "$HARNESS_WF_BLOB" ]; then
+              echo "ERROR: WORKFLOW_MAIN_HARNESS_DESYNC: Executing workflow (.github/workflows/phase1b-staging-verify.yml @ ${GITHUB_SHA}, blob ${EXEC_WF_BLOB}) differs from pinned harness commit ${HARNESS_SHA} (blob ${HARNESS_WF_BLOB})."
+              exit 1
+            fi
+          fi
 
           UNTRACKED=$(git -C harness status --porcelain --untracked-files=all)
           if [ -n "$UNTRACKED" ]; then
@@ -801,6 +810,7 @@ jobs:
       PREFLIGHT_CREDENTIALS_COUNT: ${{ needs.job_a_read_only_preflight.outputs.existing_credentials_count }}
     outputs:
       staging_url: ${{ steps.deploy.outputs.staging_url }}
+      admin_hash_touched: ${{ steps.admin_lock_status.outputs.admin_hash_touched }}
 
     steps:
       - name: Checkout immutable backend runtime baseline (05890f7f)
@@ -927,7 +937,54 @@ jobs:
           STAGING_HARNESS_JOB=kv-preflight \
             node "${RUNNER_TEMP}/harness/cli.js"
 
-          # Step 1: Immediately replace OWNER_ADMIN_TOKEN_HASH BEFORE rechecking credentials so no outside admin caller can insert credentials mid-flight.
+          # Step 1: Read-only D1 identity, credential count, and key-gate validation BEFORE touching OWNER_ADMIN_TOKEN_HASH
+          # so preflight/policy/race failures abort without destroying any existing staging owner admin token.
+          D1_META=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
+          node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
+              console.error("Staging D1 identity check failed in Job B (pre-lock).");
+              process.exit(1);
+            }
+          ' "$D1_META"
+
+          PRELOCK_CREDS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
+            --command "SELECT COUNT(*) AS credentials FROM credentials;")
+          PRELOCK_CREDENTIALS_COUNT=$(node -e '
+            const data = JSON.parse(process.argv[1]);
+            const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
+            if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
+              console.error("Uncertain pre-lock credential check batch in Job B.");
+              process.exit(1);
+            }
+            const row = batch.results[0];
+            if (!row || typeof row.credentials !== "number" || !Number.isSafeInteger(row.credentials) || row.credentials < 0) {
+              console.error("Failed pre-lock credential check query in Job B.");
+              process.exit(1);
+            }
+            process.stdout.write(String(row.credentials));
+          ' "$PRELOCK_CREDS_JSON")
+
+          PRELOCK_SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
+          PRELOCK_ENC_PRESENT=$(node -e '
+            const res = JSON.parse(process.argv[1]);
+            if (!res.success || !Array.isArray(res.result)) process.exit(1);
+            process.stdout.write(res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY") ? "true" : "false");
+          ' "$PRELOCK_SEC_JSON")
+
+          PRELOCK_DECISION_JSON=$(STAGING_HARNESS_JOB=key-gate \
+            PREFLIGHT_CREDENTIALS_COUNT="${PREFLIGHT_CREDENTIALS_COUNT}" \
+            LIVE_CREDENTIALS_COUNT="${PRELOCK_CREDENTIALS_COUNT}" \
+            LIVE_ENCRYPTION_KEY_PRESENT="${PRELOCK_ENC_PRESENT}" \
+            EXISTING_KEY_POLICY="${{ inputs.existing_encryption_key_policy }}" \
+            CONFIRM_STAGING_WRITE_FREEZE="${{ inputs.confirm_staging_write_freeze }}" \
+            ISOLATED_DATABASE_VERIFIED="true" \
+            node "${RUNNER_TEMP}/harness/cli.js")
+          echo "PRELOCK_KEY_GATE_DECISION=$PRELOCK_DECISION_JSON"
+
+          # Step 2: Acquire exclusive ephemeral admin lock ONLY after read-only pre-lock key-gate succeeds.
           echo "ADMIN_HASH_TOUCHED=true" >> "$GITHUB_ENV"
           printf 'touched' > "${RUNNER_TEMP}/job_b_admin_state"
 
@@ -962,33 +1019,27 @@ jobs:
           echo "::add-mask::$EPHEM_HASH"
           printf '%s' "$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging
 
-          # Step 2: Re-verify staging D1 UUID identity & recheck live credentials count AFTER locking external admin writes.
-          D1_META=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/d1/database/${EXPECTED_D1_UUID}")
-          node -e '
-            const res = JSON.parse(process.argv[1]);
-            if (!res.success || res.result?.uuid !== process.env.EXPECTED_D1_UUID || res.result?.name !== process.env.EXPECTED_D1_NAME) {
-              console.error("Staging D1 identity check failed in Job B.");
-              process.exit(1);
-            }
-          ' "$D1_META"
-
+          # Step 2b: Immediately recheck live credentials & key presence AFTER locking admin access to eliminate TOCTOU races.
           LIVE_CREDS_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
             --command "SELECT COUNT(*) AS credentials FROM credentials;")
           LIVE_CREDENTIALS_COUNT=$(node -e '
             const data = JSON.parse(process.argv[1]);
             const batch = Array.isArray(data) && data.length === 1 ? data[0] : null;
             if (!batch || typeof batch !== "object" || Array.isArray(batch) || batch.success !== true || !Array.isArray(batch.results) || batch.results.length !== 1) {
-              console.error("Uncertain live credential recheck batch in Job B.");
+              console.error("Uncertain post-lock credential recheck batch in Job B.");
               process.exit(1);
             }
             const row = batch.results[0];
             if (!row || typeof row.credentials !== "number" || !Number.isSafeInteger(row.credentials) || row.credentials < 0) {
-              console.error("Failed live credential recheck query in Job B.");
+              console.error("Failed post-lock credential recheck query in Job B.");
               process.exit(1);
             }
             process.stdout.write(String(row.credentials));
           ' "$LIVE_CREDS_JSON")
+          if [ "$LIVE_CREDENTIALS_COUNT" != "$PRELOCK_CREDENTIALS_COUNT" ]; then
+            echo "ERROR: CREDENTIAL_RACE_DETECTED between Job B pre-lock (${PRELOCK_CREDENTIALS_COUNT}) and post-lock (${LIVE_CREDENTIALS_COUNT})." >&2
+            exit 1
+          fi
 
           SEC_JSON=$(curl -sf -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
             "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/workers/scripts/${EXPECTED_WORKER_NAME}/secrets")
@@ -998,7 +1049,7 @@ jobs:
             process.stdout.write(res.result.some((s) => s.name === "CREDENTIAL_ENCRYPTION_KEY") ? "true" : "false");
           ' "$SEC_JSON")
 
-          # Step 3: Evaluate encryption key lifecycle decision cleanly using tested key-gate helper.
+          # Step 3: Evaluate post-lock encryption key lifecycle decision cleanly using tested key-gate helper.
           DECISION_JSON=$(STAGING_HARNESS_JOB=key-gate \
             PREFLIGHT_CREDENTIALS_COUNT="${PREFLIGHT_CREDENTIALS_COUNT}" \
             LIVE_CREDENTIALS_COUNT="${LIVE_CREDENTIALS_COUNT}" \
@@ -1020,25 +1071,22 @@ jobs:
             exit 1
           fi
 
-          # Step 4: Deploy exact commit to relaynest-staging & run smoke verification.
+          # Step 4: Deploy exact commit to relaynest-staging & verify /health (0 writes) + /admin/v1/session with rate_limit_windows cleanup.
           DEPLOY_OUT=$(pnpm exec wrangler deploy --env staging 2>&1)
           echo "$DEPLOY_OUT"
           STAGING_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest-staging\.[^[:space:]]+\.workers\.dev' | head -n 1)
           test -n "$STAGING_URL"
           echo "staging_url=$STAGING_URL" >> "$GITHUB_OUTPUT"
 
-          for attempt in 1 2 3 4 5; do
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer ${EPHEM_ADMIN}" "${STAGING_URL}/admin/v1/session" || echo "000")
-            echo "Session smoke attempt $attempt -> HTTP $CODE"
-            if [ "$CODE" = "200" ]; then
-              invalidate_job_b_admin_strict
-              trap - EXIT
-              exit 0
-            fi
-            sleep 3
-          done
-          echo "ERROR: Staging /admin/v1/session smoke test failed." >&2
-          exit 1
+          STAGING_HARNESS_JOB=job-b-smoke \
+          STAGING_URL="$STAGING_URL" \
+          EPHEM_ADMIN="$EPHEM_ADMIN" \
+          RUNTIME_BACKEND_DIR="${GITHUB_WORKSPACE}/backend-runtime/backend" \
+            node "${RUNNER_TEMP}/harness/cli.js"
+
+          invalidate_job_b_admin_strict
+          trap - EXIT
+          exit 0
 
       - name: Verify or complete Job B admin token invalidation fail-closed (always)
         if: always() && env.ADMIN_HASH_TOUCHED == 'true'
@@ -1059,6 +1107,19 @@ jobs:
           else
             echo "FAILED: Job B OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually before trusting staging." >&2
             exit 1
+          fi
+
+      - name: Export Job B admin hash touched state
+        id: admin_lock_status
+        if: always()
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          if [ "${ADMIN_HASH_TOUCHED:-false}" = "true" ] || [ -f "${RUNNER_TEMP}/job_b_admin_state" ]; then
+            echo "admin_hash_touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "admin_hash_touched=false" >> "$GITHUB_OUTPUT"
           fi
 
   job_c_admin_api_tests:
@@ -1636,6 +1697,7 @@ jobs:
       BASELINE_KV_MODELS_PUBLIC_EXPIRATION: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_expiration }}
       BASELINE_KV_MODELS_PUBLIC_METADATA_SHA256: ${{ needs.job_a_read_only_preflight.outputs.baseline_kv_models_public_metadata_sha256 }}
       UPSTREAM_JOB_B_RESULT: ${{ needs.job_b_deploy_staging.result }}
+      UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED: ${{ needs.job_b_deploy_staging.outputs.admin_hash_touched }}
       UPSTREAM_JOB_C_RESULT: ${{ needs.job_c_admin_api_tests.result }}
       UPSTREAM_JOB_D_RESULT: ${{ needs.job_d_provider_tests.result }}
       UPSTREAM_JOB_E_RESULT: ${{ needs.job_e_d1_budget_tests.result }}
@@ -1657,20 +1719,10 @@ jobs:
           npm install -g pnpm@12.22.0
           pnpm install --frozen-lockfile
 
-      - name: Scramble OWNER_ADMIN_TOKEN_HASH fail-closed & audit D1 parity (encryption key untouched)
+      - name: Audit D1 & KV parity against Job A baseline (read-only)
         shell: bash
         run: |
           set -euo pipefail
-          # Only OWNER_ADMIN_TOKEN_HASH is scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
-          # Randomizing OWNER_ADMIN_TOKEN_HASH disables any previous staging owner admin token until manually re-bootstrapped.
-          LOCK_HASH=$(openssl rand -hex 32)
-          echo "::add-mask::$LOCK_HASH"
-          if ! printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
-            echo "FAILED: Job F OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually immediately." >&2
-            exit 1
-          fi
-          echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
-
           echo "=== POST-RUN INCOMPLETE JOURNAL & D1 CLEANLINESS CHECK (FAIL-CLOSED) ==="
           INCOMPLETE_JSON=$(pnpm exec wrangler d1 execute "${EXPECTED_D1_NAME}" --remote --env staging --json \
             --command "SELECT id, resource_id, created_at FROM audit_events WHERE resource_type = 'staging_verify_run' AND action = 'staging.verify.in_progress';")
@@ -2019,6 +2071,38 @@ jobs:
               process.exit(1);
             });
           '
+
+      - name: Scramble OWNER_ADMIN_TOKEN_HASH fail-closed when admin hash was exposed (always)
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Only OWNER_ADMIN_TOKEN_HASH is conditionally scrambled here; CREDENTIAL_ENCRYPTION_KEY is NEVER rotated in Job F.
+          SHOULD_SCRAMBLE=$(node -e '
+            const b = (process.env.UPSTREAM_JOB_B_RESULT || "").trim();
+            const touched = (process.env.UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED || "").trim();
+            const c = (process.env.UPSTREAM_JOB_C_RESULT || "").trim();
+            const d = (process.env.UPSTREAM_JOB_D_RESULT || "").trim();
+            const e = (process.env.UPSTREAM_JOB_E_RESULT || "").trim();
+            const skipScramble =
+              touched === "false" &&
+              b !== "success" &&
+              c === "skipped" &&
+              d === "skipped" &&
+              e === "skipped";
+            process.stdout.write(skipScramble ? "false" : "true");
+          ')
+          if [ "$SHOULD_SCRAMBLE" = "false" ]; then
+            echo "Skipping OWNER_ADMIN_TOKEN_HASH scramble in Job F: Job B (${UPSTREAM_JOB_B_RESULT}) aborted cleanly before modifying OWNER_ADMIN_TOKEN_HASH (admin_hash_touched=false) and Jobs C/D/E were skipped."
+            exit 0
+          fi
+          LOCK_HASH=$(openssl rand -hex 32)
+          echo "::add-mask::$LOCK_HASH"
+          if ! printf '%s' "$LOCK_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH --env staging; then
+            echo "FAILED: Job F OWNER_ADMIN_TOKEN_HASH invalidation failed. Re-bootstrap OWNER_ADMIN_TOKEN_HASH manually immediately." >&2
+            exit 1
+          fi
+          echo "OWNER_ADMIN_TOKEN_HASH randomized cleanly (previous owner/CI staging admin tokens disabled; manual re-bootstrap required for interactive owner access)."
 
   job_g_recovery_cleanup:
     name: Job G — Owner-Authorized Abrupt Cancellation Evidence & Exact ID Recovery

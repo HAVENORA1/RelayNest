@@ -10,6 +10,7 @@ import {
   PacedAdminClient,
   recoverIncompleteRun,
   redactSecrets,
+  runJobBPostDeploySmokeCheck,
 } from './common.js';
 import { runJobCAdminTests } from './job-c-admin.js';
 import {
@@ -136,6 +137,23 @@ async function main(): Promise<void> {
     const stagingUrl = requireEnv('STAGING_URL');
     const adminToken = requireEnv('EPHEM_ADMIN');
 
+    const d1 = createWranglerD1Executor({
+      databaseName,
+      accountId,
+      apiToken,
+      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
+    });
+
+    if (job === 'job-b-smoke') {
+      const res = await runJobBPostDeploySmokeCheck({
+        baseUrl: stagingUrl,
+        adminToken,
+        d1,
+      });
+      console.log(JSON.stringify({ job: 'job-b-smoke', status: 'PASS', ...res }));
+      return;
+    }
+
     const client = new PacedAdminClient({
       baseUrl: stagingUrl,
       adminToken,
@@ -145,13 +163,6 @@ async function main(): Promise<void> {
       baseBackoffMs: 2500,
       maxRetryDelayMs: 65_000,
       knownSecrets: secretsToMask,
-    });
-
-    const d1 = createWranglerD1Executor({
-      databaseName,
-      accountId,
-      apiToken,
-      cwd: proc.env.RUNTIME_BACKEND_DIR?.trim() || proc.cwd(),
     });
 
     const kvNamespaceId = proc.env.EXPECTED_KV_ID?.trim() || EXPECTED_STAGING_KV_ID;

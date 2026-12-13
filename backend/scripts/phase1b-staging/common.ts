@@ -789,6 +789,15 @@ export interface PacedAdminClientOptions {
   logFn?: (message: string) => void;
 }
 
+const IDEMPOTENT_TRANSPORT_RETRY_METHODS = new Set([
+  'GET',
+  'HEAD',
+  'OPTIONS',
+  'PUT',
+  'PATCH',
+  'DELETE',
+]);
+
 export function parseRetryAfterMs(headerVal: string | null, now = Date.now()): number {
   if (!headerVal) return 0;
   const trimmed = headerVal.trim();
@@ -869,6 +878,7 @@ export class PacedAdminClient {
     path: string,
     body?: unknown,
   ): Promise<HttpResponseData> {
+    const upperMethod = method.trim().toUpperCase();
     const runTask = async (): Promise<HttpResponseData> => {
       let lastErrorMsg = '';
       let last429 = false;
@@ -885,7 +895,7 @@ export class PacedAdminClient {
         try {
           res = await this.transport.request(
             `${this.baseUrl}${path}`,
-            this.buildRequestInit(method, this.adminToken, body),
+            this.buildRequestInit(upperMethod, this.adminToken, body),
           );
           this.lastAdminCompleteMs = Date.now();
         } catch (err) {
@@ -893,17 +903,24 @@ export class PacedAdminClient {
           last429 = false;
           const rawErr = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
           lastErrorMsg = this.redact(rawErr);
+          if (!IDEMPOTENT_TRANSPORT_RETRY_METHODS.has(upperMethod)) {
+            throw new Error(
+              this.redact(
+                `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} aborted without retry on non-idempotent transport/timeout error (prevents duplicate or untracked creation): ${lastErrorMsg}`,
+              ),
+            );
+          }
           if (attempt >= this.maxRetries) {
             throw new Error(
               this.redact(
-                `ADMIN_REQUEST_FAILED: ${method} ${path} failed after ${attempt + 1} attempt(s): ${lastErrorMsg}`,
+                `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} failed after ${attempt + 1} attempt(s): ${lastErrorMsg}`,
               ),
             );
           }
           const delayMs = this.computeRetryDelayMs(attempt, 0);
           this.logFn(
             this.redact(
-              `[PacedAdminClient] ${method} ${path} transient error on attempt ${attempt + 1}/${this.maxRetries + 1} (${lastErrorMsg}); retrying in ${delayMs}ms`,
+              `[PacedAdminClient] ${upperMethod} ${path} transient error on attempt ${attempt + 1}/${this.maxRetries + 1} (${lastErrorMsg}); retrying in ${delayMs}ms`,
             ),
           );
           await this.sleepFn(delayMs);
@@ -917,14 +934,14 @@ export class PacedAdminClient {
           if (attempt >= this.maxRetries) {
             throw new Error(
               this.redact(
-                `ADMIN_RATE_LIMIT_EXHAUSTED: ${method} ${path} received HTTP 429 across ${attempt + 1} attempt(s) (last Retry-After=${retryAfterMs}ms).`,
+                `ADMIN_RATE_LIMIT_EXHAUSTED: ${upperMethod} ${path} received HTTP 429 across ${attempt + 1} attempt(s) (last Retry-After=${retryAfterMs}ms).`,
               ),
             );
           }
           const delayMs = this.computeRetryDelayMs(attempt, retryAfterMs);
           this.logFn(
             this.redact(
-              `[PacedAdminClient] ${method} ${path} hit HTTP 429 on attempt ${attempt + 1}/${this.maxRetries + 1} (Retry-After=${retryAfterMs}ms); sleeping ${delayMs}ms`,
+              `[PacedAdminClient] ${upperMethod} ${path} hit HTTP 429 on attempt ${attempt + 1}/${this.maxRetries + 1} (Retry-After=${retryAfterMs}ms); sleeping ${delayMs}ms`,
             ),
           );
           await this.sleepFn(delayMs);
@@ -937,8 +954,8 @@ export class PacedAdminClient {
       throw new Error(
         this.redact(
           last429
-            ? `ADMIN_RATE_LIMIT_EXHAUSTED: ${method} ${path} exhausted retries.`
-            : `ADMIN_REQUEST_FAILED: ${method} ${path} exhausted retries: ${lastErrorMsg}`,
+            ? `ADMIN_RATE_LIMIT_EXHAUSTED: ${upperMethod} ${path} exhausted retries.`
+            : `ADMIN_REQUEST_FAILED: ${upperMethod} ${path} exhausted retries: ${lastErrorMsg}`,
         ),
       );
     };
@@ -1054,6 +1071,198 @@ export async function deleteRowsByExactIds(
     await d1.execute(`DELETE FROM ${table} WHERE ${column} IN (${inList});`);
   }
   return uniqueIds.length;
+}
+
+export async function snapshotAdminRateLimitWindows(
+  d1: D1Executor,
+): Promise<Map<number, RateLimitWindowSnapshot>> {
+  const rlRows = await d1.query<Record<string, unknown>>(
+    `SELECT scope, window_start, expires_at, count, updated_at
+     FROM rate_limit_windows WHERE scope = 'admin:global';`,
+  );
+  const out = new Map<number, RateLimitWindowSnapshot>();
+  for (const r of rlRows) {
+    const ws = Number(r.window_start);
+    if (Number.isSafeInteger(ws)) {
+      out.set(ws, {
+        scope: String(r.scope),
+        window_start: ws,
+        expires_at: Number(r.expires_at ?? 0),
+        count: Number(r.count ?? 0),
+        updated_at: Number(r.updated_at ?? 0),
+      });
+    }
+  }
+  return out;
+}
+
+export async function restoreAdminRateLimitWindows(
+  d1: D1Executor,
+  baseline: ReadonlyMap<number, RateLimitWindowSnapshot>,
+  startedMs: number,
+): Promise<void> {
+  const startMinuteMs = Math.floor(Math.max(0, startedMs - 60_000) / 60_000) * 60_000;
+  const rows = await d1.query<{ window_start: number }>(
+    `SELECT window_start FROM rate_limit_windows
+     WHERE scope = 'admin:global' AND window_start >= ${startMinuteMs};`,
+  );
+  for (const row of rows) {
+    const ws = Number(row.window_start);
+    if (!Number.isSafeInteger(ws)) continue;
+    const baseWin = baseline.get(ws);
+    if (baseWin) {
+      await d1.execute(
+        `UPDATE rate_limit_windows SET
+           expires_at = ${sqlLit(baseWin.expires_at)},
+           count = ${sqlLit(baseWin.count)},
+           updated_at = ${sqlLit(baseWin.updated_at)}
+         WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
+      );
+    } else {
+      await d1.execute(
+        `DELETE FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
+      );
+    }
+  }
+}
+
+export interface JobBSmokeOptions {
+  baseUrl: string;
+  adminToken: string;
+  d1: D1Executor;
+  transport?: HttpTransport;
+  maxHealthAttempts?: number;
+  maxSessionAttempts?: number;
+  pollIntervalMs?: number;
+  requestTimeoutMs?: number;
+  sleepFn?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+export interface JobBSmokeResult {
+  healthAttempts: number;
+  sessionAttempts: number;
+  environment: string;
+  authenticated: boolean;
+  rateLimitCleaned: boolean;
+}
+
+/**
+ * Verifies post-deploy Worker readiness via zero-write GET /health polling
+ * before running an authenticated GET /admin/v1/session check, while
+ * deterministically restoring/deleting only Job B's admin:global
+ * rate_limit_windows entries in finally.
+ */
+export async function runJobBPostDeploySmokeCheck(
+  options: JobBSmokeOptions,
+): Promise<JobBSmokeResult> {
+  const baseUrl = options.baseUrl.replace(/\/+$/, '');
+  const transport = options.transport ?? createFetchHttpTransport();
+  const maxHealthAttempts = Math.max(1, options.maxHealthAttempts ?? 5);
+  const maxSessionAttempts = Math.max(1, options.maxSessionAttempts ?? 3);
+  const pollIntervalMs = Math.max(0, options.pollIntervalMs ?? 3000);
+  const requestTimeoutMs = Math.max(0, options.requestTimeoutMs ?? 15_000);
+  const sleeper = options.sleepFn ?? sleep;
+  const nowFn = options.now ?? (() => Date.now());
+  const maskList = [options.adminToken];
+
+  const buildSignal = (): AbortSignal | undefined =>
+    requestTimeoutMs > 0 && typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(requestTimeoutMs)
+      : undefined;
+
+  await options.d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
+
+  let healthAttempts = 0;
+  let healthOk = false;
+  let lastHealthError = 'no_attempt';
+  for (let attempt = 1; attempt <= maxHealthAttempts; attempt += 1) {
+    healthAttempts = attempt;
+    try {
+      const sig = buildSignal();
+      const res = await transport.request(`${baseUrl}/health`, {
+        method: 'GET',
+        ...(sig ? { signal: sig } : {}),
+      });
+      if (res.status === 200 && res.json?.status === 'ok') {
+        healthOk = true;
+        break;
+      }
+      lastHealthError = `HTTP ${res.status}`;
+    } catch (err) {
+      lastHealthError = redactSecrets(err instanceof Error ? err.message : String(err), maskList);
+    }
+    if (attempt < maxHealthAttempts) {
+      await sleeper(pollIntervalMs);
+    }
+  }
+  if (!healthOk) {
+    throw new Error(
+      redactSecrets(
+        `JOB_B_HEALTH_SMOKE_FAILED: ${baseUrl}/health did not return 200 ok across ${healthAttempts} attempt(s): ${lastHealthError}`,
+        maskList,
+      ),
+    );
+  }
+
+  const startedMs = nowFn();
+  const baselineWindows = await snapshotAdminRateLimitWindows(options.d1);
+  let sessionAttempts = 0;
+  let environment = '';
+  let authenticated = false;
+
+  try {
+    let lastSessionError = 'no_attempt';
+    for (let attempt = 1; attempt <= maxSessionAttempts; attempt += 1) {
+      sessionAttempts = attempt;
+      try {
+        const sig = buildSignal();
+        const res = await transport.request(`${baseUrl}/admin/v1/session`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${options.adminToken}` },
+          ...(sig ? { signal: sig } : {}),
+        });
+        const data = (res.json?.data ?? null) as Record<string, unknown> | null;
+        if (
+          res.status === 200 &&
+          data?.authenticated === true &&
+          typeof data?.environment === 'string' &&
+          data.environment === 'staging'
+        ) {
+          authenticated = true;
+          environment = data.environment;
+          break;
+        }
+        lastSessionError = `HTTP ${res.status} (env=${String(data?.environment ?? 'unknown')})`;
+        if (res.status !== 401 && res.status !== 503 && res.status !== 429) {
+          break;
+        }
+      } catch (err) {
+        lastSessionError = redactSecrets(err instanceof Error ? err.message : String(err), maskList);
+      }
+      if (attempt < maxSessionAttempts) {
+        await sleeper(pollIntervalMs);
+      }
+    }
+    if (!authenticated) {
+      throw new Error(
+        redactSecrets(
+          `JOB_B_SESSION_SMOKE_FAILED: ${baseUrl}/admin/v1/session verification failed across ${sessionAttempts} attempt(s): ${lastSessionError}`,
+          maskList,
+        ),
+      );
+    }
+  } finally {
+    await restoreAdminRateLimitWindows(options.d1, baselineWindows, startedMs);
+  }
+
+  return {
+    healthAttempts,
+    sessionAttempts,
+    environment,
+    authenticated,
+    rateLimitCleaned: true,
+  };
 }
 
 export interface SnapshotBudgetRow {
@@ -1396,22 +1605,10 @@ export class CleanupTracker {
     this.baselineExternalHostingMetricIds.clear();
     for (const r of extMetrics) this.baselineExternalHostingMetricIds.add(String(r.id));
 
-    const rlRows = await this.d1.query<Record<string, unknown>>(
-      `SELECT scope, window_start, expires_at, count, updated_at
-       FROM rate_limit_windows WHERE scope = 'admin:global';`,
-    );
+    const baselineWindows = await snapshotAdminRateLimitWindows(this.d1);
     this.baselineAdminRateLimitWindows.clear();
-    for (const r of rlRows) {
-      const ws = Number(r.window_start);
-      if (Number.isSafeInteger(ws)) {
-        this.baselineAdminRateLimitWindows.set(ws, {
-          scope: String(r.scope),
-          window_start: ws,
-          expires_at: Number(r.expires_at ?? 0),
-          count: Number(r.count ?? 0),
-          updated_at: Number(r.updated_at ?? 0),
-        });
-      }
+    for (const [ws, entry] of baselineWindows.entries()) {
+      this.baselineAdminRateLimitWindows.set(ws, entry);
     }
 
     if (kvKeysToInspect.length > 0 && !this.kvAdapter) {
@@ -1906,29 +2103,7 @@ export class CleanupTracker {
     }
 
     if (this.hasBaselineExternalSnapshot) {
-      const startMinuteMs = Math.floor(Math.max(0, this.testStartedMs - 60_000) / 60_000) * 60_000;
-      const rows = await this.d1.query<{ window_start: number }>(
-        `SELECT window_start FROM rate_limit_windows
-         WHERE scope = 'admin:global' AND window_start >= ${startMinuteMs};`,
-      );
-      for (const row of rows) {
-        const ws = Number(row.window_start);
-        if (!Number.isSafeInteger(ws)) continue;
-        const baseWin = this.baselineAdminRateLimitWindows.get(ws);
-        if (baseWin) {
-          await this.d1.execute(
-            `UPDATE rate_limit_windows SET
-               expires_at = ${sqlLit(baseWin.expires_at)},
-               count = ${sqlLit(baseWin.count)},
-               updated_at = ${sqlLit(baseWin.updated_at)}
-             WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
-          );
-        } else {
-          await this.d1.execute(
-            `DELETE FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${sqlLit(ws)};`,
-          );
-        }
-      }
+      await restoreAdminRateLimitWindows(this.d1, this.baselineAdminRateLimitWindows, this.testStartedMs);
     }
   }
 

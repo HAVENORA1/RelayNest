@@ -71,10 +71,12 @@ export async function runJobDProviderTests(
   const mockOrigin = validateMockOrigin(options.mockBaseUrl, options.allowInsecureLocalMockForUnitTest);
   const mockRoot = options.mockBaseUrl.replace(/\/+$/, '');
   const mockHost = mockOrigin.hostname.toLowerCase();
+  const todayUtc = new Date((options.now ?? Date.now)()).toISOString().slice(0, 10);
 
   try {
     await d1.verifyDatabaseIdentity(EXPECTED_STAGING_D1_NAME, EXPECTED_STAGING_D1_UUID);
     await tracker.snapshotBaselineExternalState(['models:public:v1']);
+    await tracker.snapshotTodayBudget(todayUtc);
     await verifyLiveStagingPreflightGate(client, d1);
     tracker.markKvMutatedInTest('models:public:v1', 'invalidated');
     await tracker.flushJournal();
@@ -86,6 +88,9 @@ export async function runJobDProviderTests(
     assert(routingRes.status === 200, `GET /routing failed: ${routingRes.status}`);
 
     const origSettings = (settingsRes.json?.data ?? {}) as Record<string, unknown>;
+    const preEnabledWriteGuard =
+      origSettings['security.d1_write_guard_enabled'] === true ||
+      origSettings['security.d1_write_guard_enabled'] === 'true';
     tracker.trackSettingsSnapshot(origSettings);
     tracker.trackRoutingSnapshot(routingRes.json?.data as never);
 
@@ -314,6 +319,11 @@ export async function runJobDProviderTests(
         stream: false,
       });
       assert(chatRes.status === 200, `Fallback chat call ${i} failed: ${chatRes.status}`);
+      const fbReqId = chatRes.headers.get('x-request-id') ?? '';
+      if (fbReqId) {
+        tracker.requestIds.add(fbReqId);
+        await tracker.flushJournal();
+      }
     }
 
     const p1After = await client.admin('GET', `/admin/v1/providers/${p1.provId}`);
@@ -346,7 +356,7 @@ export async function runJobDProviderTests(
     await waitForBackgroundWritesSettled(d1, {
       requestId: sseReqId,
       expectUsageEvent: true,
-      expectReservationReconciled: false,
+      expectReservationReconciled: preEnabledWriteGuard,
       sleepFn: options.sleepFn,
     });
     mockPassed.push('mock_sse_stream');

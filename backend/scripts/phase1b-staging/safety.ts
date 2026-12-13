@@ -1079,6 +1079,148 @@ export function auditJobFFailClosedParsingAndParity(jobFBlock: string): void {
       );
     }
   }
+  auditJobFAdminTokenOrdering(jobFBlock);
+}
+
+export interface JobFAdminLockdownInput {
+  jobBResult: string;
+  jobBAdminHashTouched: string;
+  jobCResult: string;
+  jobDResult: string;
+  jobEResult: string;
+}
+
+/**
+ * Determines fail-closed whether Job F must scramble OWNER_ADMIN_TOKEN_HASH.
+ * Skips scrambling ONLY when Job B explicitly reported admin_hash_touched=false
+ * before aborting and Jobs C/D/E were all skipped; any exposure or uncertainty
+ * requires fail-closed scrambling.
+ */
+export function shouldJobFScrambleAdminToken(input: JobFAdminLockdownInput): {
+  scramble: boolean;
+  reason: string;
+} {
+  const bResult = input.jobBResult.trim();
+  const touched = input.jobBAdminHashTouched.trim();
+  const cResult = input.jobCResult.trim();
+  const dResult = input.jobDResult.trim();
+  const eResult = input.jobEResult.trim();
+
+  if (
+    touched === 'false' &&
+    bResult !== 'success' &&
+    cResult === 'skipped' &&
+    dResult === 'skipped' &&
+    eResult === 'skipped'
+  ) {
+    return {
+      scramble: false,
+      reason: `Job B (${bResult || 'unknown'}) aborted before modifying OWNER_ADMIN_TOKEN_HASH and Jobs C/D/E were skipped.`,
+    };
+  }
+  if (touched === 'true') {
+    return {
+      scramble: true,
+      reason: 'Job B marked OWNER_ADMIN_TOKEN_HASH touched; enforcing fail-closed lockdown.',
+    };
+  }
+  if (cResult !== 'skipped' || dResult !== 'skipped' || eResult !== 'skipped') {
+    return {
+      scramble: true,
+      reason: `Upstream mutating job(s) ran (C=${cResult}, D=${dResult}, E=${eResult}); enforcing fail-closed lockdown.`,
+    };
+  }
+  return {
+    scramble: true,
+    reason: `Uncertain or exposed admin hash state (B=${bResult || 'unknown'}, admin_hash_touched=${touched || 'empty'}); failing closed by scrambling OWNER_ADMIN_TOKEN_HASH.`,
+  };
+}
+
+export function verifyMainHarnessWorkflowSync(input: {
+  executingWorkflowBlobSha: string;
+  harnessWorkflowBlobSha: string;
+  executingCommitSha: string;
+  harnessCommitSha: string;
+}): { synced: true; blobSha: string } {
+  if (!SAFE_HEX_SHA_RE.test(input.executingWorkflowBlobSha)) {
+    throw new Error(
+      `WORKFLOW_MAIN_HARNESS_DESYNC: Invalid executing workflow blob SHA "${input.executingWorkflowBlobSha}".`,
+    );
+  }
+  if (!SAFE_HEX_SHA_RE.test(input.harnessWorkflowBlobSha)) {
+    throw new Error(
+      `WORKFLOW_MAIN_HARNESS_DESYNC: Invalid harness workflow blob SHA "${input.harnessWorkflowBlobSha}".`,
+    );
+  }
+  if (input.executingWorkflowBlobSha !== input.harnessWorkflowBlobSha) {
+    throw new Error(
+      `WORKFLOW_MAIN_HARNESS_DESYNC: Executing main workflow (${input.executingCommitSha}, blob ${input.executingWorkflowBlobSha}) differs from pinned harness workflow (${input.harnessCommitSha}, blob ${input.harnessWorkflowBlobSha}). Sync PR #1 into verify/phase-1b-staging-harness and update .github/workflows/phase1b-staging-verify.yml on main.`,
+    );
+  }
+  return { synced: true, blobSha: input.executingWorkflowBlobSha };
+}
+
+export function auditJobAMainHarnessWorkflowSync(jobABlock: string): void {
+  for (const marker of [
+    'WORKFLOW_MAIN_HARNESS_DESYNC',
+    'EXEC_WF_BLOB',
+    'HARNESS_WF_BLOB',
+    'GITHUB_SHA',
+  ]) {
+    if (!jobABlock.includes(marker)) {
+      throw new Error(
+        `JOB_A_MISSING_WORKFLOW_SYNC_GUARD: Job A must verify executing workflow blob matches harness commit via "${marker}".`,
+      );
+    }
+  }
+}
+
+export function auditJobBAdminTokenAndRateLimitSafety(jobBBlock: string): void {
+  const prelockIdx = jobBBlock.indexOf('PRELOCK_CREDENTIALS_COUNT');
+  const prelockGateIdx = jobBBlock.indexOf('LIVE_CREDENTIALS_COUNT="${PRELOCK_CREDENTIALS_COUNT}"');
+  const ephemSecretPutIdx = jobBBlock.indexOf('"$EPHEM_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH');
+  const secretPutIdx = ephemSecretPutIdx >= 0 ? ephemSecretPutIdx : jobBBlock.indexOf('wrangler secret put OWNER_ADMIN_TOKEN_HASH');
+  const postlockRecheckIdx = jobBBlock.indexOf('LIVE_CREDS_JSON=');
+  if (prelockIdx < 0 || prelockGateIdx < 0 || secretPutIdx < 0 || prelockIdx > secretPutIdx || prelockGateIdx > secretPutIdx) {
+    throw new Error(
+      'JOB_B_PRELOCK_KEYGATE_ORDER_VIOLATION: Job B must validate credentials count & key-gate BEFORE mutating OWNER_ADMIN_TOKEN_HASH.',
+    );
+  }
+  if (postlockRecheckIdx < 0 || postlockRecheckIdx < secretPutIdx) {
+    throw new Error(
+      'JOB_B_POSTLOCK_RECHECK_MISSING: Job B must recheck live credentials count AFTER locking OWNER_ADMIN_TOKEN_HASH to prevent TOCTOU races.',
+    );
+  }
+  if (!jobBBlock.includes('admin_hash_touched')) {
+    throw new Error(
+      'JOB_B_MISSING_ADMIN_HASH_TOUCHED_OUTPUT: Job B must export admin_hash_touched output fail-closed.',
+    );
+  }
+  if (!jobBBlock.includes('STAGING_HARNESS_JOB=job-b-smoke')) {
+    throw new Error(
+      'JOB_B_MISSING_RATE_LIMIT_SAFE_SMOKE: Job B must execute STAGING_HARNESS_JOB=job-b-smoke so admin:global rate_limit_windows rows are cleaned up.',
+    );
+  }
+  if (/curl[^\n]*\/admin\/v1\/session/.test(jobBBlock)) {
+    throw new Error(
+      'JOB_B_RAW_SESSION_CURL_VIOLATION: Job B must not invoke raw curl /admin/v1/session without rate_limit_windows cleanup.',
+    );
+  }
+}
+
+export function auditJobFAdminTokenOrdering(jobFBlock: string): void {
+  if (!jobFBlock.includes('UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED')) {
+    throw new Error(
+      'JOB_F_MISSING_ADMIN_HASH_TOUCHED_GATE: Job F must inspect UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED before scrambling OWNER_ADMIN_TOKEN_HASH.',
+    );
+  }
+  const parityIdx = jobFBlock.indexOf('POST-RUN CLEANLINESS, ROUTING & SETTINGS PARITY PASSED');
+  const scrambleIdx = jobFBlock.indexOf('wrangler secret put OWNER_ADMIN_TOKEN_HASH');
+  if (parityIdx < 0 || scrambleIdx < 0 || scrambleIdx < parityIdx) {
+    throw new Error(
+      'JOB_F_ADMIN_LOCKDOWN_ORDER_VIOLATION: Job F must run read-only D1 & KV parity checks before its gated if:always() OWNER_ADMIN_TOKEN_HASH lockdown step.',
+    );
+  }
 }
 
 export function auditJobAKvBaselineCapture(jobABlock: string): void {
@@ -1356,8 +1498,10 @@ export function auditWorkflowSecurityPolicy(workflowYaml: string): void {
   }
 
   auditJobRawDiffGuard(jobA, 'job_a_read_only_preflight');
+  auditJobAMainHarnessWorkflowSync(jobA);
   const jobB = extractJobBlock(workflowYaml, 'job_b_deploy_staging');
   auditJobBKvPreflightGate(jobB);
+  auditJobBAdminTokenAndRateLimitSafety(jobB);
   const jobF = extractJobBlock(workflowYaml, 'job_f_post_run_lockdown');
   auditJobFFailClosedParsingAndParity(jobF);
 }

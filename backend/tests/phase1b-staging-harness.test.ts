@@ -30,7 +30,10 @@ import {
   parseRetryAfterMs,
   recoverIncompleteRun,
   redactSecrets,
+  restoreAdminRateLimitWindows,
   type RecoveryEvidenceBundle,
+  runJobBPostDeploySmokeCheck,
+  snapshotAdminRateLimitWindows,
   verifyLiveStagingPreflightGate,
   waitForBackgroundWritesSettled,
   type D1Executor,
@@ -38,8 +41,11 @@ import {
 } from '../scripts/phase1b-staging/common';
 import {
   auditJobAKvBaselineCapture,
+  auditJobAMainHarnessWorkflowSync,
   auditJobAMigrationInspectionReadOnly,
+  auditJobBAdminTokenAndRateLimitSafety,
   auditJobBKvPreflightGate,
+  auditJobFAdminTokenOrdering,
   auditJobFFailClosedParsingAndParity,
   auditJobRawDiffGuard,
   auditPreCheckoutWorkingDirectories,
@@ -65,9 +71,11 @@ import {
   parseJobARoutingPoliciesResponse,
   parseJobASettingsResponse,
   parseJobATableCountsResponse,
+  shouldJobFScrambleAdminToken,
   validateHarnessDiffEntries,
   verifyHarnessCheckoutScope,
   verifyJobFParityResponses,
+  verifyMainHarnessWorkflowSync,
   verifyReadOnlyD1MigrationResponses,
   verifyWorkflowArtifactConsistency,
 } from '../scripts/phase1b-staging/safety';
@@ -1782,23 +1790,47 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
     });
     await expect(always429.admin('GET', '/admin/v1/providers')).rejects.toThrow(/ADMIN_RATE_LIMIT_EXHAUSTED/);
 
-    // Test 3: Repeated network/timeout errors throw ADMIN_REQUEST_FAILED cleanly
-    const alwaysTimeout = new PacedAdminClient({
+    // Test 3: Non-idempotent POST aborts immediately (1 attempt, zero retries) on timeout while GET retries and fails after maxRetries
+    let postTimeoutCalls = 0;
+    const alwaysTimeoutPost = new PacedAdminClient({
       baseUrl: 'https://relaynest-staging.example.workers.dev',
       adminToken: TEST_ADMIN_TOKEN,
       transport: {
         async request() {
+          postTimeoutCalls += 1;
           throw new DOMException(`Timeout Bearer ${TEST_ADMIN_TOKEN}`, 'TimeoutError');
         },
       },
       minIntervalMs: 10,
-      maxRetries: 1,
+      maxRetries: 3,
       baseBackoffMs: 10,
       sleepFn: fakeSleep,
       logFn: (m) => logs.push(m),
     });
-    await expect(alwaysTimeout.admin('POST', '/admin/v1/providers')).rejects.toThrow(/ADMIN_REQUEST_FAILED/);
+    await expect(alwaysTimeoutPost.admin('POST', '/admin/v1/providers')).rejects.toThrow(
+      /ADMIN_REQUEST_FAILED.*non-idempotent/,
+    );
+    expect(postTimeoutCalls).toBe(1);
     expect(logs.join('\n')).not.toContain(TEST_ADMIN_TOKEN);
+
+    let getTimeoutCalls = 0;
+    const alwaysTimeoutGet = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: {
+        async request() {
+          getTimeoutCalls += 1;
+          throw new DOMException(`Timeout Bearer ${TEST_ADMIN_TOKEN}`, 'TimeoutError');
+        },
+      },
+      minIntervalMs: 10,
+      maxRetries: 2,
+      baseBackoffMs: 10,
+      sleepFn: fakeSleep,
+      logFn: (m) => logs.push(m),
+    });
+    await expect(alwaysTimeoutGet.admin('GET', '/admin/v1/settings')).rejects.toThrow(/ADMIN_REQUEST_FAILED/);
+    expect(getTimeoutCalls).toBe(3);
   });
 
   it('Finding 5b: waitForBackgroundWritesSettled polls until background waitUntil completes and fails clearly on timeout', async () => {
@@ -3469,5 +3501,453 @@ describe('Phase 1B Staging Verification Harness — Safety & Runner Regression S
     expect(() =>
       auditJobFFailClosedParsingAndParity(jobF.replaceAll('EXPECTED_NATURAL_EXPIRATION', 'OMIT_NAT_EXP')),
     ).toThrow(/JOB_F_MISSING_KV_TTL_PARITY_GUARD/);
+  });
+
+  it('Blocker 1 — Job B smoke polls /health (0 writes), tests /admin/v1/session, restores rate_limit_windows, and passes Job B -> Job C -> Job F parity', async () => {
+    const bundle = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const app = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1 = createSqliteD1Executor(bundle);
+    const kv = createMemoryKvCleanupAdapter(bundle.kv);
+    bundle.db.db.exec(`UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';`);
+
+    // A. Starting with empty rate_limit_windows: Job B -> Job C -> Job F parity must stay 0
+    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
+    const appTransport = createAppTransport(app, bundle);
+    let requestIndex = 0;
+    const requestedPaths: string[] = [];
+    const trackingTransport: HttpTransport = {
+      async request(url: string, init: RequestInit) {
+        requestedPaths.push(`${init.method ?? 'GET'} ${new URL(url).pathname}`);
+        requestIndex += 1;
+        // Simulate first /health poll 503 during Worker propagation (0 D1 writes)
+        if (new URL(url).pathname === '/health' && requestIndex === 1) {
+          return {
+            status: 503,
+            headers: new Headers(),
+            text: JSON.stringify({ status: 'degraded' }),
+            json: { status: 'degraded' },
+          };
+        }
+        return appTransport.request(url, init);
+      },
+    };
+
+    const smokeRes = await runJobBPostDeploySmokeCheck({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      d1,
+      transport: trackingTransport,
+      pollIntervalMs: 0,
+    });
+    expect(smokeRes).toEqual({
+      healthAttempts: 2,
+      sessionAttempts: 1,
+      environment: 'staging',
+      authenticated: true,
+      rateLimitCleaned: true,
+    });
+    expect(requestedPaths).toEqual([
+      'GET /health',
+      'GET /health',
+      'GET /admin/v1/session',
+    ]);
+    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
+
+    // Chained Job C executes after Job B smoke and restores cleanly -> rate_limit_windows still 0
+    const client = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: appTransport,
+      minIntervalMs: 0,
+    });
+    await runJobCAdminTests(client, d1, { enableAnalyticsRefreshTest: false, kv });
+    expect(tableCount(bundle, 'rate_limit_windows')).toBe(0);
+
+    // B. Pre-existing admin:global rate_limit_windows row MUST have exact count & updated_at preserved
+    const fixedNowMs = 1_700_000_000_000;
+    const minWin = Math.floor(fixedNowMs / 60_000) * 60_000;
+    bundle.db.db.exec(`
+      INSERT INTO rate_limit_windows (scope, window_start, expires_at, count, updated_at)
+      VALUES ('admin:global', ${minWin}, ${minWin + 600_000}, 7, ${fixedNowMs - 5_000});
+    `);
+    const smokeWithPreexisting = await runJobBPostDeploySmokeCheck({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      d1,
+      transport: appTransport,
+      pollIntervalMs: 0,
+      now: () => fixedNowMs,
+    });
+    expect(smokeWithPreexisting.rateLimitCleaned).toBe(true);
+    const preserved = bundle.db.db
+      .prepare(`SELECT count, updated_at FROM rate_limit_windows WHERE scope = 'admin:global' AND window_start = ${minWin};`)
+      .get() as { count: number; updated_at: number };
+    expect(preserved).toEqual({ count: 7, updated_at: fixedNowMs - 5_000 });
+
+    // C. Failure after post-auth rate-limit write (non-staging env) still cleans up admin:global in finally
+    const prodBundle = await createTestEnv({ ENVIRONMENT: 'production' });
+    const prodApp = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const prodD1 = createSqliteD1Executor(prodBundle);
+    await expect(
+      runJobBPostDeploySmokeCheck({
+        baseUrl: 'https://relaynest-staging.example.workers.dev',
+        adminToken: TEST_ADMIN_TOKEN,
+        d1: prodD1,
+        transport: createAppTransport(prodApp, prodBundle),
+        pollIntervalMs: 0,
+      }),
+    ).rejects.toThrow(/JOB_B_SESSION_SMOKE_FAILED/);
+    expect(tableCount(prodBundle, 'rate_limit_windows')).toBe(0);
+
+    // D. Chained Job A -> Job B -> Job F parity check verifies rate_limit_windows == 0
+    const baselineSnap = await snapshotAdminRateLimitWindows(d1);
+    expect(baselineSnap.size).toBe(1);
+    await restoreAdminRateLimitWindows(d1, baselineSnap, fixedNowMs);
+  });
+
+  it('Blocker 2 & 5 — OWNER_ADMIN_TOKEN_HASH validation ordering (Jobs B & F) and main <-> harness workflow sync guard', async () => {
+    // 1. Job F fail-closed admin scramble gating truth table
+    expect(
+      shouldJobFScrambleAdminToken({
+        jobBResult: 'failure',
+        jobBAdminHashTouched: 'false',
+        jobCResult: 'skipped',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      }),
+    ).toMatchObject({ scramble: false });
+
+    expect(
+      shouldJobFScrambleAdminToken({
+        jobBResult: 'cancelled',
+        jobBAdminHashTouched: 'false',
+        jobCResult: 'skipped',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      }),
+    ).toMatchObject({ scramble: false });
+
+    for (const exposedCase of [
+      {
+        jobBResult: 'failure',
+        jobBAdminHashTouched: 'true',
+        jobCResult: 'skipped',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      },
+      {
+        jobBResult: 'failure',
+        jobBAdminHashTouched: '',
+        jobCResult: 'skipped',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      },
+      {
+        jobBResult: 'success',
+        jobBAdminHashTouched: 'true',
+        jobCResult: 'success',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      },
+      {
+        jobBResult: 'success',
+        jobBAdminHashTouched: 'false',
+        jobCResult: 'skipped',
+        jobDResult: 'skipped',
+        jobEResult: 'skipped',
+      },
+    ]) {
+      expect(shouldJobFScrambleAdminToken(exposedCase)).toMatchObject({ scramble: true });
+    }
+
+    // 2. Main <-> harness workflow blob sync helper
+    const blobA = 'a'.repeat(40);
+    const blobB = 'b'.repeat(40);
+    expect(
+      verifyMainHarnessWorkflowSync({
+        executingWorkflowBlobSha: blobA,
+        harnessWorkflowBlobSha: blobA,
+        executingCommitSha: '1'.repeat(40),
+        harnessCommitSha: '2'.repeat(40),
+      }),
+    ).toEqual({ synced: true, blobSha: blobA });
+
+    expect(() =>
+      verifyMainHarnessWorkflowSync({
+        executingWorkflowBlobSha: blobA,
+        harnessWorkflowBlobSha: blobB,
+        executingCommitSha: '1'.repeat(40),
+        harnessCommitSha: '2'.repeat(40),
+      }),
+    ).toThrow(/WORKFLOW_MAIN_HARNESS_DESYNC/);
+
+    // 3. Static workflow audits reject regressions in actual phase1b-staging-verify.yml
+    const fsMod = 'node:fs/promises';
+    const fs = (await import(fsMod)) as { readFile(p: URL, enc: 'utf8'): Promise<string> };
+    const wfYaml = await fs.readFile(new URL('../../.github/workflows/phase1b-staging-verify.yml', import.meta.url), 'utf8');
+    const jobA = extractJobBlock(wfYaml, 'job_a_read_only_preflight');
+    const jobB = extractJobBlock(wfYaml, 'job_b_deploy_staging');
+    const jobF = extractJobBlock(wfYaml, 'job_f_post_run_lockdown');
+
+    expect(() => auditJobAMainHarnessWorkflowSync(jobA)).not.toThrow();
+    expect(() => auditJobBAdminTokenAndRateLimitSafety(jobB)).not.toThrow();
+    expect(() => auditJobFAdminTokenOrdering(jobF)).not.toThrow();
+
+    expect(() =>
+      auditJobAMainHarnessWorkflowSync(jobA.replaceAll('WORKFLOW_MAIN_HARNESS_DESYNC', 'IGNORED')),
+    ).toThrow(/JOB_A_MISSING_WORKFLOW_SYNC_GUARD/);
+
+    expect(() =>
+      auditJobBAdminTokenAndRateLimitSafety(
+        jobB.replace('STAGING_HARNESS_JOB=job-b-smoke', 'echo skip smoke') + '\ncurl "${STAGING_URL}/admin/v1/session"\n',
+      ),
+    ).toThrow(/JOB_B_MISSING_RATE_LIMIT_SAFE_SMOKE|JOB_B_RAW_SESSION_CURL_VIOLATION/);
+
+    expect(() =>
+      auditJobBAdminTokenAndRateLimitSafety(
+        jobB.replaceAll('PRELOCK_CREDENTIALS_COUNT', 'REMOVED_PRELOCK'),
+      ),
+    ).toThrow(/JOB_B_PRELOCK_KEYGATE_ORDER_VIOLATION/);
+
+    expect(() =>
+      auditJobBAdminTokenAndRateLimitSafety(
+        jobB.replace('LIVE_CREDS_JSON=', 'REMOVED_POSTLOCK='),
+      ),
+    ).toThrow(/JOB_B_POSTLOCK_RECHECK_MISSING/);
+
+    expect(() =>
+      auditJobFAdminTokenOrdering(jobF.replaceAll('UPSTREAM_JOB_B_ADMIN_HASH_TOUCHED', 'REMOVED_GATE')),
+    ).toThrow(/JOB_F_MISSING_ADMIN_HASH_TOUCHED_GATE/);
+  });
+
+  it('Blocker 3 — Job D snapshotTodayBudget() restores absent and pre-existing d1_write_budget_daily across pass, abort, and Job G crash recovery when guard is enabled', async () => {
+    const fixedNowMs = Date.UTC(2026, 11, 13, 10, 0, 0);
+    const todayUtc = new Date(fixedNowMs).toISOString().slice(0, 10);
+
+    // Case A: d1_write_guard_enabled=true & empty d1_write_budget_daily -> restores back to 0 rows
+    const bundleA = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const appA = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1A = createSqliteD1Executor(bundleA);
+    const kvA = createMemoryKvCleanupAdapter(bundleA.kv);
+    const clientA = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: createAppTransport(appA, bundleA),
+      minIntervalMs: 0,
+    });
+    bundleA.db.db.exec(`
+      UPDATE settings SET value_json = 'true' WHERE key = 'security.d1_write_guard_enabled';
+      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
+    `);
+    installStagingMockResponses(mockFetch);
+
+    await runJobDProviderTests(clientA, d1A, {
+      mockBaseUrl: 'https://mock.relaynest.test',
+      kv: kvA,
+      now: () => fixedNowMs,
+      sleepFn: async () => {},
+    });
+    expect(tableCount(bundleA, 'd1_write_budget_daily')).toBe(0);
+    expect(tableCount(bundleA, 'd1_write_reservations')).toBe(0);
+
+    // Case B: d1_write_guard_enabled=true & pre-existing todayUtc row -> restores exact pre-existing values after pass AND mid-run abort
+    const bundleB = await createTestEnv({ ENVIRONMENT: 'staging' });
+    const appB = createApp({ preAuthLimiter: new InMemoryIpLimiter(500) });
+    const d1B = createSqliteD1Executor(bundleB);
+    const kvB = createMemoryKvCleanupAdapter(bundleB.kv);
+    const clientB = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      transport: createAppTransport(appB, bundleB),
+      minIntervalMs: 0,
+    });
+    bundleB.db.db.exec(`
+      UPDATE settings SET value_json = 'true' WHERE key = 'security.d1_write_guard_enabled';
+      UPDATE settings SET value_json = '500' WHERE key = 'admin.default_rate_limit_per_min';
+      INSERT INTO d1_write_budget_daily (utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at)
+      VALUES ('${todayUtc}', 0, 14, 14, 0, ${fixedNowMs - 10_000});
+    `);
+
+    await runJobDProviderTests(clientB, d1B, {
+      mockBaseUrl: 'https://mock.relaynest.test',
+      kv: kvB,
+      now: () => fixedNowMs,
+      sleepFn: async () => {},
+    });
+    const rowAfterPass = bundleB.db.db
+      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
+      .get() as Record<string, unknown>;
+    expect(rowAfterPass).toEqual({
+      utc_date: todayUtc,
+      reserved_writes: 0,
+      observed_writes: 14,
+      estimated_writes: 14,
+      highest_stage_alert: 0,
+      updated_at: fixedNowMs - 10_000,
+    });
+    expect(tableCount(bundleB, 'd1_write_reservations')).toBe(0);
+
+    // Abort mid-SSE stream (throws on /s/sse after fallback gateway calls already mutated d1_write_budget_daily)
+    mockFetch.setDefault((input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes('/s/sse')) return jsonResponse({ error: 'sse failed' }, 500);
+      if (url.includes('nonexistent-p1b-probe.invalid')) return Promise.reject(new TypeError('DNS fail'));
+      if (url.includes('/s/401')) return jsonResponse({ error: { message: 'Invalid' } }, 401);
+      if (url.includes('/s/403-json')) return jsonResponse({ error: { message: 'Forbidden' } }, 403);
+      if (url.includes('/s/403-waf')) return new Response('<html>WAF</html>', { status: 403 });
+      if (url.includes('/s/429')) return jsonResponse({ error: { message: 'RL' } }, 429, { 'retry-after': '45' });
+      if (url.includes('/s/503')) return jsonResponse({ error: { message: '503' } }, 503);
+      if (url.includes('/s/timeout')) return Promise.reject(new DOMException('Aborted', 'AbortError'));
+      if (url.includes('/s/ok') && typeof init?.body === 'string' && !init.body.includes('"stream":true')) {
+        return jsonResponse({
+          id: 'chat-ok',
+          object: 'chat.completion',
+          choices: [{ index: 0, message: { role: 'assistant', content: 'OK' }, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 },
+        });
+      }
+      return jsonResponse({ error: 'unexpected' }, 500);
+    });
+    await expect(
+      runJobDProviderTests(clientB, d1B, {
+        mockBaseUrl: 'https://mock.relaynest.test',
+        kv: kvB,
+        now: () => fixedNowMs,
+        sleepFn: async () => {},
+      }),
+    ).rejects.toThrow(/Mock SSE failed/i);
+    const rowAfterAbort = bundleB.db.db
+      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
+      .get() as Record<string, unknown>;
+    expect(rowAfterAbort).toEqual(rowAfterPass);
+    expect(tableCount(bundleB, 'd1_write_reservations')).toBe(0);
+
+    // Case C: Flushed Job D manifest records shouldRestoreTodayBudget & recovers via Job G recoverIncompleteRun
+    const crashTracker = new CleanupTracker(clientB, d1B, {
+      runId: 'p1b_jobd_budget_crash',
+      jobName: 'd',
+      kv: kvB,
+      now: () => fixedNowMs,
+    });
+    crashTracker.markStart();
+    await crashTracker.snapshotBaselineExternalState(['models:public:v1']);
+    await crashTracker.snapshotTodayBudget(todayUtc);
+    await crashTracker.flushJournal('staging.verify.in_progress');
+    expect(crashTracker.toManifest().shouldRestoreTodayBudget).toBe(true);
+    expect(crashTracker.toManifest().todayBudgetDate).toBe(todayUtc);
+    expect(crashTracker.toManifest().todayBudgetSnapshot?.observed_writes).toBe(14);
+    bundleB.db.db.exec(`UPDATE d1_write_budget_daily SET observed_writes = 99, estimated_writes = 99 WHERE utc_date = '${todayUtc}';`);
+    await recoverIncompleteRun(clientB, d1B, {
+      targetRunId: 'p1b_jobd_budget_crash',
+      ownerAuthorized: true,
+      kv: kvB,
+      now: () => fixedNowMs,
+      preserveEvidence: () => {},
+    });
+    const rowAfterRecovery = bundleB.db.db
+      .prepare(`SELECT utc_date, reserved_writes, observed_writes, estimated_writes, highest_stage_alert, updated_at FROM d1_write_budget_daily WHERE utc_date = '${todayUtc}';`)
+      .get() as Record<string, unknown>;
+    expect(rowAfterRecovery).toEqual(rowAfterPass);
+    bundleB.db.db.exec(`DELETE FROM audit_events WHERE id = 'aud_p1b_jobd_budget_crash';`);
+  });
+
+  it('Blocker 4 — PacedAdminClient never retries non-idempotent POST on timeout/network errors, retries POST on HTTP 429, and retries idempotent GET/PATCH/DELETE on timeout', async () => {
+    const sleepCalls: number[] = [];
+    const logs: string[] = [];
+    const sleepFn = async (ms: number) => {
+      sleepCalls.push(ms);
+    };
+
+    // 1. POST (case-insensitive 'post' & 'POST') on TimeoutError / AbortError / TypeError -> MUST fail after 1 call
+    for (const methodName of ['POST', 'post']) {
+      let calls = 0;
+      const client = new PacedAdminClient({
+        baseUrl: 'https://relaynest-staging.example.workers.dev',
+        adminToken: TEST_ADMIN_TOKEN,
+        minIntervalMs: 0,
+        maxRetries: 3,
+        baseBackoffMs: 25,
+        sleepFn,
+        logFn: (m) => logs.push(m),
+        transport: {
+          async request() {
+            calls += 1;
+            throw new DOMException(`Timed out Bearer ${TEST_ADMIN_TOKEN}`, 'AbortError');
+          },
+        },
+      });
+      await expect(client.admin(methodName, '/admin/v1/providers', { name: 'x' })).rejects.toThrow(
+        /ADMIN_REQUEST_FAILED: POST \/admin\/v1\/providers aborted without retry/,
+      );
+      expect(calls).toBe(1);
+    }
+
+    // 2. POST on HTTP 429 STILL retries (rate-limit middleware runs BEFORE handler) & succeeds on attempt 2
+    let post429Calls = 0;
+    const clientPost429 = new PacedAdminClient({
+      baseUrl: 'https://relaynest-staging.example.workers.dev',
+      adminToken: TEST_ADMIN_TOKEN,
+      minIntervalMs: 0,
+      maxRetries: 2,
+      baseBackoffMs: 25,
+      sleepFn,
+      randomFn: () => 0,
+      transport: {
+        async request() {
+          post429Calls += 1;
+          if (post429Calls === 1) {
+            return {
+              status: 429,
+              headers: new Headers({ 'retry-after': '1' }),
+              text: '{}',
+              json: {},
+            };
+          }
+          return {
+            status: 201,
+            headers: new Headers(),
+            text: JSON.stringify({ data: { id: 'prv_1' } }),
+            json: { data: { id: 'prv_1' } },
+          };
+        },
+      },
+    });
+    const post429Res = await clientPost429.admin('POST', '/admin/v1/providers', { name: 'y' });
+    expect(post429Res.status).toBe(201);
+    expect(post429Calls).toBe(2);
+
+    // 3. Idempotent methods (GET, PATCH, DELETE) STILL retry transient TimeoutError & succeed on attempt 2
+    for (const idempMethod of ['GET', 'PATCH', 'DELETE'] as const) {
+      let attemptCount = 0;
+      const clientIdemp = new PacedAdminClient({
+        baseUrl: 'https://relaynest-staging.example.workers.dev',
+        adminToken: TEST_ADMIN_TOKEN,
+        minIntervalMs: 0,
+        maxRetries: 2,
+        baseBackoffMs: 15,
+        sleepFn,
+        randomFn: () => 0,
+        logFn: (m) => logs.push(m),
+        transport: {
+          async request() {
+            attemptCount += 1;
+            if (attemptCount === 1) {
+              throw new DOMException('Transient socket timeout', 'TimeoutError');
+            }
+            return {
+              status: 200,
+              headers: new Headers(),
+              text: JSON.stringify({ data: { ok: true } }),
+              json: { data: { ok: true } },
+            };
+          },
+        },
+      });
+      const okRes = await clientIdemp.admin(idempMethod, '/admin/v1/settings');
+      expect(okRes.status).toBe(200);
+      expect(attemptCount).toBe(2);
+    }
+
+    expect(logs.join('\n')).not.toContain(TEST_ADMIN_TOKEN);
   });
 });
