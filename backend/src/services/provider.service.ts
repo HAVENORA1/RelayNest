@@ -1,15 +1,16 @@
 import type { AdapterType, AuthType, Env } from '../types';
+import { AccountsRepository } from '../repositories/accounts.repository';
 import { ProvidersRepository, type ProviderRow } from '../repositories/providers.repository';
 import { CredentialsRepository } from '../repositories/credentials.repository';
+import { RoutingRepository } from '../repositories/routing.repository';
 import { SettingsService } from './settings.service';
 import { EncryptionService } from './encryption.service';
 import { AuditService } from './audit.service';
 import { AlertsService } from './alerts.service';
 import { QuotaService } from './quota.service';
 import { invalidatePublicModelsCache } from './cache';
-import type { AdapterTestOutcome, AdapterTestResult } from '../adapters/adapter.interface';
+import { executeConnectionTest, type ConnectionTestResult } from './connection-test';
 import { resolveAdapter } from '../adapters';
-import { classifyTestConnectionException } from '../adapters/normalize';
 import { RelayNestError } from '../utils/errors';
 import { validateExtraHeaders, validateProviderUrl } from '../utils/ssrf';
 import { nowMs } from '../utils/time';
@@ -71,6 +72,7 @@ export function toProviderDto(row: ProviderRow): ProviderDto {
 export class ProviderService {
   constructor(
     private readonly providersRepo: ProvidersRepository,
+    private readonly accountsRepo: AccountsRepository,
     private readonly credentialsRepo: CredentialsRepository,
     private readonly settingsService: SettingsService,
     private readonly encryptionService: EncryptionService,
@@ -78,6 +80,7 @@ export class ProviderService {
     private readonly alertsService: AlertsService,
     private readonly quotaService: QuotaService,
     private readonly env: Env,
+    private readonly routingRepo?: RoutingRepository,
   ) {}
 
   async list(): Promise<ProviderDto[]> {
@@ -298,14 +301,11 @@ export class ProviderService {
     return toProviderDto(updated!);
   }
 
-  async testConnection(id: string, requestId: string): Promise<{
-    ok: boolean;
-    supported: boolean;
-    outcome: AdapterTestOutcome;
-    latency_ms: number;
-    message: string;
-    credential_id?: string;
-  }> {
+  async testConnection(
+    id: string,
+    requestId: string,
+    options?: { account_id?: string; credential_id?: string },
+  ): Promise<ConnectionTestResult> {
     const provider = await this.providersRepo.findById(id);
     if (!provider) {
       throw new RelayNestError({
@@ -317,127 +317,26 @@ export class ProviderService {
       });
     }
 
-    const hostAllowlist = await this.settingsService.getStringArray('security.provider_host_allowlist');
-    validateProviderUrl(provider.base_url, { environment: this.env.ENVIRONMENT, hostAllowlist });
-
-    const adapter = resolveAdapter(provider.adapter_type, provider.base_url, provider.name);
-    if (provider.adapter_type === 'generic_http') {
-      const unsupported = await adapter.testConnection({
-        provider: {
-          id: provider.id,
-          name: provider.name,
-          baseUrl: provider.base_url,
-          authType: provider.auth_type,
-          authHeaderName: provider.auth_header_name,
-          requestPath: provider.request_path,
-          extraHeaders: {},
-          timeoutMs: provider.timeout_ms,
-        },
-        credential: { plaintextSecret: '' },
+    return executeConnectionTest(
+      {
+        providersRepo: this.providersRepo,
+        accountsRepo: this.accountsRepo,
+        credentialsRepo: this.credentialsRepo,
+        encryptionService: this.encryptionService,
+        alertsService: this.alertsService,
+        quotaService: this.quotaService,
+        settingsService: this.settingsService,
+        routingRepo: this.routingRepo,
+        env: this.env,
+      },
+      {
+        mode: 'provider',
+        provider,
+        explicitAccountId: options?.account_id,
+        explicitCredentialId: options?.credential_id,
         requestId,
-      });
-      return {
-        ok: false,
-        supported: false,
-        outcome: unsupported.outcome ?? 'unsupported',
-        latency_ms: 0,
-        message: unsupported.messageSafe,
-      };
-    }
-
-    const creds = await this.credentialsRepo.listByProvider(id);
-    const activeCred = creds.find((c) => c.enabled === 1) ?? creds[0];
-    if (!activeCred) {
-      throw new RelayNestError({
-        httpStatus: 400,
-        code: 'invalid_request',
-        message: 'Provider has no configured credential to test.',
-        type: 'invalid_request_error',
-        retryable: false,
-      });
-    }
-
-    const secret = await this.encryptionService.decryptCredential(
-      activeCred.encrypted_secret,
-      provider.id,
-      activeCred.id,
+      },
     );
-    let extraHeaders: Record<string, string> = {};
-    try {
-      extraHeaders = JSON.parse(provider.extra_headers_json) as Record<string, string>;
-    } catch {
-      extraHeaders = {};
-    }
-
-    let result: AdapterTestResult;
-    try {
-      result = await adapter.testConnection({
-        provider: {
-          id: provider.id,
-          name: provider.name,
-          baseUrl: provider.base_url,
-          authType: provider.auth_type,
-          authHeaderName: provider.auth_header_name,
-          requestPath: provider.request_path,
-          extraHeaders,
-          timeoutMs: provider.timeout_ms,
-        },
-        credential: { plaintextSecret: secret },
-        requestId,
-      });
-    } catch (err) {
-      result = classifyTestConnectionException(err, 0);
-    }
-
-    if (result.supported === false || result.outcome === 'unsupported') {
-      return {
-        ok: false,
-        supported: false,
-        outcome: 'unsupported',
-        latency_ms: result.latencyMs,
-        message: result.messageSafe,
-        credential_id: activeCred.id,
-      };
-    }
-
-    const outcome: AdapterTestOutcome = result.outcome ?? (result.ok ? 'ok' : 'error');
-    const now = nowMs();
-    await this.providersRepo.updateHealth(provider.id, {
-      health_status: result.ok ? 'healthy' : 'degraded',
-      consecutive_failures: result.ok ? 0 : provider.consecutive_failures + 1,
-      circuit_open_until: result.ok ? null : provider.circuit_open_until,
-      last_error_code: result.ok
-        ? null
-        : outcome === 'timeout'
-          ? 'provider_timeout'
-          : (result.providerCode ?? outcome ?? 'test_failed'),
-      last_health_check_at: now,
-      updated_at: now,
-    });
-
-    if (result.quotaSnapshots && result.quotaSnapshots.length > 0) {
-      await this.quotaService.saveSnapshots(provider.id, activeCred.id, result.quotaSnapshots);
-    }
-
-    if (!result.ok) {
-      await this.alertsService.raiseDeduped({
-        type: 'provider_unavailable',
-        severity: 'warning',
-        title: `Provider test failed for ${provider.name}`,
-        detail: result.messageSafe,
-        resourceType: 'provider',
-        resourceId: provider.id,
-      });
-    }
-
-    return {
-      ok: result.ok,
-      supported: true,
-      outcome,
-      latency_ms: result.latencyMs,
-      message: result.messageSafe,
-      credential_id: activeCred.id,
-    };
   }
 
   async listRemoteModels(id: string, requestId: string) {
@@ -460,8 +359,16 @@ export class ProviderService {
       return { supported: false, models: [] };
     }
 
-    const creds = await this.credentialsRepo.listByProvider(id);
-    const activeCred = creds.find((c) => c.enabled === 1) ?? creds[0];
+    const [accounts, creds] = await Promise.all([
+      this.accountsRepo.listByProvider(id),
+      this.credentialsRepo.listByProvider(id),
+    ]);
+    const enabledAccountIds = new Set(accounts.filter((a) => a.enabled === 1).map((a) => a.id));
+    const activeCred =
+      creds.find((c) => c.enabled === 1 && c.health_status !== 'invalid' && enabledAccountIds.has(c.account_id)) ??
+      creds.find((c) => c.enabled === 1 && enabledAccountIds.has(c.account_id)) ??
+      creds.find((c) => c.enabled === 1) ??
+      creds[0];
     if (!activeCred) {
       throw new RelayNestError({
         httpStatus: 400,

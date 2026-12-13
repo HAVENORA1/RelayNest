@@ -24,6 +24,7 @@ export interface UsageEventRow {
   attempt_no: number;
   client_id: string | null;
   provider_id: string | null;
+  account_id?: string | null;
   credential_id: string | null;
   model_group_public_id: string | null;
   model_upstream_id: string | null;
@@ -42,6 +43,7 @@ export interface UsageEventRow {
 export interface QuotaSnapshotRow {
   id: string;
   provider_id: string;
+  account_id?: string | null;
   credential_id: string;
   metric: 'requests' | 'tokens';
   period: 'minute' | 'day' | 'month' | 'unknown';
@@ -113,11 +115,11 @@ export class UsageRepository {
     const insertEvent = this.db
       .prepare(
         `INSERT INTO usage_events (
-          id, request_id, attempt_no, client_id, provider_id, credential_id,
+          id, request_id, attempt_no, client_id, provider_id, account_id, credential_id,
           model_group_public_id, model_upstream_id, status, http_status, error_code,
           retryable, input_tokens, output_tokens, total_tokens, token_source,
           duration_ms, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         event.id,
@@ -125,6 +127,7 @@ export class UsageRepository {
         event.attempt_no,
         event.client_id,
         event.provider_id,
+        event.account_id ?? null,
         event.credential_id,
         event.model_group_public_id,
         event.model_upstream_id,
@@ -141,16 +144,18 @@ export class UsageRepository {
       );
 
     if (event.provider_id && event.credential_id) {
+      const accountId = event.account_id ?? null;
+      const accountBucket = accountId ?? '__legacy_unknown__';
       const upsertDaily = this.db
         .prepare(
           `INSERT INTO usage_daily (
-            date, provider_id, credential_id, attempts_count, success_count,
+            date, provider_id, account_id, account_bucket, credential_id, attempts_count, success_count,
             failure_count, provider_rate_limit_count,
             provider_input_tokens, provider_output_tokens, provider_total_tokens,
             estimated_input_tokens, estimated_output_tokens, estimated_total_tokens,
             updated_at
-          ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(date, provider_id, credential_id) DO UPDATE SET
+          ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(date, provider_id, account_bucket, credential_id) DO UPDATE SET
             attempts_count            = attempts_count + 1,
             success_count             = success_count + excluded.success_count,
             failure_count             = failure_count + excluded.failure_count,
@@ -166,6 +171,8 @@ export class UsageRepository {
         .bind(
           dailyDate,
           event.provider_id,
+          accountId,
+          accountBucket,
           event.credential_id,
           isSuccess,
           isFailure,
@@ -429,13 +436,14 @@ export class UsageRepository {
     await this.db
       .prepare(
         `INSERT INTO quota_snapshots (
-          id, provider_id, credential_id, metric, period,
+          id, provider_id, account_id, credential_id, metric, period,
           limit_value, remaining_value, reset_at, source, observed_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         row.id,
         row.provider_id,
+        row.account_id ?? null,
         row.credential_id,
         row.metric,
         row.period,

@@ -73,6 +73,14 @@ export type AdapterType = 'openai_compatible' | 'gemini' | 'generic_http';
 export type AuthType = 'bearer' | 'x_goog_api_key' | 'custom_header';
 export type CostClass = 'free' | 'paid' | 'unknown';
 export type HealthStatus = 'healthy' | 'degraded' | 'cooldown' | 'invalid' | 'unknown';
+export type EligibilityMode = 'all_accounts' | 'selected_accounts';
+export type AccountAvailability =
+  | 'usable'
+  | 'no_credentials'
+  | 'all_credentials_disabled'
+  | 'all_credentials_invalid'
+  | 'cooldown'
+  | 'disabled';
 export type SelectionStrategy =
   | 'priority'
   | 'round_robin'

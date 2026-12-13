@@ -17,6 +17,7 @@ export class QuotaService {
     providerId: string,
     credentialId: string,
     snapshots: ExtractedQuotaSnapshot[],
+    accountId?: string | null,
   ): Promise<void> {
     if (this.shouldShedTelemetry && (await this.shouldShedTelemetry())) {
       safeLog('warn', 'd1_write_guard_shed_quota_snapshots', { providerId, credentialId });
@@ -29,6 +30,7 @@ export class QuotaService {
         await this.usageRepo.insertQuotaSnapshotThrottled({
           id: `qts_${crypto.randomUUID()}`,
           provider_id: providerId,
+          account_id: accountId ?? null,
           credential_id: credentialId,
           metric: snap.metric,
           period: snap.period,

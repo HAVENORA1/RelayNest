@@ -4,7 +4,12 @@ import { RelayNestError } from '../utils/errors';
  * Reads a JSON request body bounded strictly by byte length BEFORE calling JSON.parse().
  * Prevents oversized payloads from consuming Worker memory/CPU and enforces 413 vs 400.
  */
-export async function readBoundedJsonBody(request: Request, maxBytes: number): Promise<unknown> {
+export async function readBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+  options?: { allowEmpty?: boolean },
+): Promise<unknown> {
+  const allowEmpty = options?.allowEmpty ?? false;
   const contentType = request.headers.get('content-type');
   if (contentType !== null) {
     const mediaType = contentType.split(';')[0]?.trim().toLowerCase() ?? '';
@@ -34,6 +39,7 @@ export async function readBoundedJsonBody(request: Request, maxBytes: number): P
   }
 
   if (!request.body) {
+    if (allowEmpty) return {};
     throw new RelayNestError({
       httpStatus: 400,
       code: 'invalid_request',
@@ -78,6 +84,7 @@ export async function readBoundedJsonBody(request: Request, maxBytes: number): P
   }
 
   if (totalBytes === 0) {
+    if (allowEmpty) return {};
     throw new RelayNestError({
       httpStatus: 400,
       code: 'invalid_request',
@@ -95,6 +102,9 @@ export async function readBoundedJsonBody(request: Request, maxBytes: number): P
   }
 
   const text = new TextDecoder().decode(combined);
+  if (allowEmpty && text.trim().length === 0) {
+    return {};
+  }
   try {
     return JSON.parse(text) as unknown;
   } catch {
@@ -106,6 +116,13 @@ export async function readBoundedJsonBody(request: Request, maxBytes: number): P
       retryable: false,
     });
   }
+}
+
+export async function readOptionalBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+): Promise<unknown> {
+  return readBoundedJsonBody(request, maxBytes, { allowEmpty: true });
 }
 
 export interface PaginationCursor {

@@ -1,5 +1,6 @@
 import type { Env } from './types';
 import { ProvidersRepository } from './repositories/providers.repository';
+import { AccountsRepository } from './repositories/accounts.repository';
 import { CredentialsRepository } from './repositories/credentials.repository';
 import { FallbackGroupsRepository } from './repositories/fallback-groups.repository';
 import { ModelsRepository } from './repositories/models.repository';
@@ -24,6 +25,7 @@ import {
 } from './services/rate-limit.service';
 import { HealthService } from './services/health.service';
 import { ProviderService } from './services/provider.service';
+import { AccountService } from './services/account.service';
 import { CredentialService } from './services/credential.service';
 import { FallbackGroupService } from './services/fallback-group.service';
 import { ModelService } from './services/model.service';
@@ -42,6 +44,7 @@ export interface AppContainer {
   preAuthLimiter: InMemoryIpLimiter;
   repos: {
     providers: ProvidersRepository;
+    accounts: AccountsRepository;
     credentials: CredentialsRepository;
     groups: FallbackGroupsRepository;
     models: ModelsRepository;
@@ -64,6 +67,7 @@ export interface AppContainer {
     rateLimit: RateLimitService;
     health: HealthService;
     providers: ProviderService;
+    accounts: AccountService;
     credentials: CredentialService;
     groups: FallbackGroupService;
     models: ModelService;
@@ -87,6 +91,7 @@ export function createContainer(
   preAuthLimiter: InMemoryIpLimiter = sharedPreAuthAdminLimiter,
 ): AppContainer {
   const providersRepo = new ProvidersRepository(env.DB);
+  const accountsRepo = new AccountsRepository(env.DB);
   const credentialsRepo = new CredentialsRepository(env.DB);
   const groupsRepo = new FallbackGroupsRepository(env.DB);
   const modelsRepo = new ModelsRepository(env.DB);
@@ -135,6 +140,7 @@ export function createContainer(
   );
   const providers = new ProviderService(
     providersRepo,
+    accountsRepo,
     credentialsRepo,
     settings,
     encryption,
@@ -142,9 +148,23 @@ export function createContainer(
     alerts,
     quotas,
     env,
+    routingRepo,
+  );
+  const accounts = new AccountService(
+    accountsRepo,
+    providersRepo,
+    credentialsRepo,
+    encryption,
+    audit,
+    alerts,
+    quotas,
+    settings,
+    env,
+    routingRepo,
   );
   const credentials = new CredentialService(
     credentialsRepo,
+    accountsRepo,
     providersRepo,
     encryption,
     audit,
@@ -158,6 +178,7 @@ export function createContainer(
   const models = new ModelService(
     modelsRepo,
     providersRepo,
+    accountsRepo,
     groupsRepo,
     credentialsRepo,
     encryption,
@@ -194,6 +215,7 @@ export function createContainer(
     preAuthLimiter,
     repos: {
       providers: providersRepo,
+      accounts: accountsRepo,
       credentials: credentialsRepo,
       groups: groupsRepo,
       models: modelsRepo,
@@ -216,6 +238,7 @@ export function createContainer(
       rateLimit,
       health,
       providers,
+      accounts,
       credentials,
       groups,
       models,

@@ -22,12 +22,45 @@ export function parseStrictBody<T>(schema: z.ZodType<T>, raw: unknown): T {
 export const AdapterTypeSchema = z.enum(['openai_compatible', 'gemini', 'generic_http']);
 export const AuthTypeSchema = z.enum(['bearer', 'x_goog_api_key', 'custom_header']);
 export const CostClassSchema = z.enum(['free', 'paid', 'unknown']);
+export const EligibilityModeSchema = z.enum(['all_accounts', 'selected_accounts']);
 export const SelectionStrategySchema = z.enum([
   'priority',
   'round_robin',
   'least_recently_used',
   'least_observed_usage',
 ]);
+
+export const AccountCreateSchema = z
+  .object({
+    label: z.string().trim().min(1).max(80),
+    owner_note: z.string().trim().max(256).nullable().optional(),
+    priority: z.number().int().min(1).max(10_000).optional(),
+    enabled: z.boolean().optional(),
+  })
+  .strict();
+
+export const AccountUpdateSchema = z
+  .object({
+    label: z.string().trim().min(1).max(80).optional(),
+    owner_note: z.string().trim().max(256).nullable().optional(),
+    priority: z.number().int().min(1).max(10_000).optional(),
+    enabled: z.boolean().optional(),
+    reset_health: z.boolean().optional(),
+  })
+  .strict();
+
+export const AccountTestRequestSchema = z
+  .object({
+    credential_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
+
+export const ProviderTestRequestSchema = z
+  .object({
+    account_id: z.string().trim().min(1).max(128).optional(),
+    credential_id: z.string().trim().min(1).max(128).optional(),
+  })
+  .strict();
 
 export const ProviderCreateSchema = z
   .object({
@@ -79,6 +112,7 @@ export const ProviderUpdateSchema = z
 
 export const CredentialCreateSchema = z
   .object({
+    account_id: z.string().trim().min(1).max(128).optional(),
     label: z.string().trim().min(1).max(80),
     secret: z.string().trim().min(4).max(2048),
     enabled: z.boolean().optional(),
@@ -87,6 +121,7 @@ export const CredentialCreateSchema = z
 
 export const CredentialUpdateSchema = z
   .object({
+    account_id: z.string().trim().min(1).max(128).optional(),
     label: z.string().trim().min(1).max(80).optional(),
     enabled: z.boolean().optional(),
     reset_health: z.boolean().optional(),
@@ -200,6 +235,8 @@ export const ModelCreateSchema = z
     display_name: z.string().trim().min(1).max(120),
     cost_class: CostClassSchema.optional(),
     enabled: z.boolean().optional(),
+    eligibility_mode: EligibilityModeSchema.optional(),
+    eligible_account_ids: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
     capabilities: ModelCapabilitiesSchema.optional(),
     context_length: z.number().int().positive().max(10_000_000).nullable().optional(),
     max_output_tokens: z.number().int().positive().max(1_000_000).nullable().optional(),
@@ -214,10 +251,19 @@ export const ModelUpdateSchema = z
     display_name: z.string().trim().min(1).max(120).optional(),
     cost_class: CostClassSchema.optional(),
     enabled: z.boolean().optional(),
+    eligibility_mode: EligibilityModeSchema.optional(),
+    eligible_account_ids: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
     capabilities: ModelCapabilitiesSchema.optional(),
     context_length: z.number().int().positive().max(10_000_000).nullable().optional(),
     max_output_tokens: z.number().int().positive().max(1_000_000).nullable().optional(),
     metadata: z.record(z.string(), z.unknown()).optional(),
+  })
+  .strict();
+
+export const ModelEligibleAccountsUpdateSchema = z
+  .object({
+    eligibility_mode: EligibilityModeSchema,
+    eligible_account_ids: z.array(z.string().trim().min(1).max(128)).max(200).optional(),
   })
   .strict();
 
@@ -252,7 +298,7 @@ export const RoutingUpdateSchema = z
     free_only: z.boolean().optional(),
     auto_routing_enabled: z.boolean().optional(),
     max_total_attempts: z.number().int().min(1).max(5).optional(),
-    max_per_provider_attempts: z.number().int().min(1).max(2).optional(),
+    max_per_provider_attempts: z.number().int().min(1).max(5).optional(),
     request_timeout_ms: z.number().int().min(5000).max(120_000).optional(),
     cooldown_seconds: z.number().int().min(5).max(86_400).optional(),
     circuit_failure_threshold: z.number().int().min(1).max(50).optional(),

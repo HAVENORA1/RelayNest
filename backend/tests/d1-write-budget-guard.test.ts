@@ -79,13 +79,22 @@ describe('D1 Daily Write Budget Guard — Reservation Lifecycle, SSE Leases, Cra
         .bind(pid, `Prov${i}`, `https://api${i}.example.com/v1`, i * 10, now, now)
         .run();
 
+      const aid = `acct_${i}`;
+      await bundle.db
+        .prepare(
+          `INSERT INTO accounts (id, provider_id, label, priority, enabled, health_status, created_at, updated_at)
+           VALUES (?, ?, 'Default', 100, 1, 'healthy', ?, ?)`,
+        )
+        .bind(aid, pid, now, now)
+        .run();
+
       const ct = await enc.encryptCredential(`sk_secret_${i}`, pid, cid);
       await bundle.db
         .prepare(
-          `INSERT INTO credentials (id, provider_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
-           VALUES (?, ?, 'k', ?, 1, ?, 1, 'healthy', ?, ?)`,
+          `INSERT INTO credentials (id, provider_id, account_id, label, encrypted_secret, encryption_key_version, key_fingerprint, enabled, health_status, created_at, updated_at)
+           VALUES (?, ?, ?, 'k', ?, 1, ?, 1, 'healthy', ?, ?)`,
         )
-        .bind(cid, pid, ct.ciphertext, ct.fingerprint, now, now)
+        .bind(cid, pid, aid, ct.ciphertext, ct.fingerprint, now, now)
         .run();
 
       await bundle.db

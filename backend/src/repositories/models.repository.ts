@@ -1,4 +1,4 @@
-import type { AdapterType, AuthType, CostClass, HealthStatus } from '../types';
+import type { AdapterType, AuthType, CostClass, EligibilityMode, HealthStatus } from '../types';
 
 export interface ModelRow {
   id: string;
@@ -8,6 +8,7 @@ export interface ModelRow {
   display_name: string;
   cost_class: CostClass;
   enabled: number;
+  eligibility_mode: EligibilityMode;
   capabilities_json: string;
   context_length: number | null;
   max_output_tokens: number | null;
@@ -20,6 +21,7 @@ export interface CandidateModelRow {
   model_row_id: string;
   upstream_model_id: string;
   cost_class: CostClass;
+  eligibility_mode: EligibilityMode;
   capabilities_json: string;
   max_output_tokens: number | null;
   context_length: number | null;
@@ -83,31 +85,167 @@ export class ModelsRepository {
       .first<ModelRow>();
   }
 
-  async create(row: ModelRow): Promise<void> {
-    await this.db
+  async listEligibleAccountIds(modelId: string): Promise<string[]> {
+    const res = await this.db
+      .prepare('SELECT account_id FROM model_account_eligibility WHERE model_id = ? ORDER BY account_id ASC')
+      .bind(modelId)
+      .all<{ account_id: string }>();
+    return res.results.map((r) => r.account_id);
+  }
+
+  async listEligibleAccountIdsByModels(modelIds: string[]): Promise<Map<string, string[]>> {
+    const map = new Map<string, string[]>();
+    if (modelIds.length === 0) return map;
+    const placeholders = modelIds.map(() => '?').join(',');
+    const res = await this.db
       .prepare(
-        `INSERT INTO models (
-          id, provider_id, group_id, upstream_model_id, display_name, cost_class,
-          enabled, capabilities_json, context_length, max_output_tokens, metadata_json,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `SELECT model_id, account_id
+         FROM model_account_eligibility
+         WHERE model_id IN (${placeholders})
+         ORDER BY account_id ASC`,
       )
-      .bind(
-        row.id,
-        row.provider_id,
-        row.group_id,
-        row.upstream_model_id,
-        row.display_name,
-        row.cost_class,
-        row.enabled,
-        row.capabilities_json,
-        row.context_length,
-        row.max_output_tokens,
-        row.metadata_json,
-        row.created_at,
-        row.updated_at,
-      )
-      .run();
+      .bind(...modelIds)
+      .all<{ model_id: string; account_id: string }>();
+    for (const r of res.results) {
+      const list = map.get(r.model_id) ?? [];
+      list.push(r.account_id);
+      map.set(r.model_id, list);
+    }
+    return map;
+  }
+
+  async create(row: ModelRow, eligibleAccountIds: string[] = []): Promise<void> {
+    if (row.eligibility_mode === 'all_accounts') {
+      await this.db
+        .prepare(
+          `INSERT INTO models (
+            id, provider_id, group_id, upstream_model_id, display_name, cost_class,
+            enabled, eligibility_mode, capabilities_json, context_length, max_output_tokens, metadata_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'all_accounts', ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          row.id,
+          row.provider_id,
+          row.group_id,
+          row.upstream_model_id,
+          row.display_name,
+          row.cost_class,
+          row.enabled,
+          row.capabilities_json,
+          row.context_length,
+          row.max_output_tokens,
+          row.metadata_json,
+          row.created_at,
+          row.updated_at,
+        )
+        .run();
+      return;
+    }
+
+    // Trigger-safe atomic creation sequence: insert 'all_accounts' -> insert eligibility -> flip 'selected_accounts'
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `INSERT INTO models (
+            id, provider_id, group_id, upstream_model_id, display_name, cost_class,
+            enabled, eligibility_mode, capabilities_json, context_length, max_output_tokens, metadata_json,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 'all_accounts', ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          row.id,
+          row.provider_id,
+          row.group_id,
+          row.upstream_model_id,
+          row.display_name,
+          row.cost_class,
+          row.enabled,
+          row.capabilities_json,
+          row.context_length,
+          row.max_output_tokens,
+          row.metadata_json,
+          row.created_at,
+          row.updated_at,
+        ),
+    ];
+    for (const accountId of eligibleAccountIds) {
+      stmts.push(
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO model_account_eligibility (model_id, account_id, created_at) VALUES (?, ?, ?)',
+          )
+          .bind(row.id, accountId, row.created_at),
+      );
+    }
+    stmts.push(
+      this.db
+        .prepare("UPDATE models SET eligibility_mode = 'selected_accounts', updated_at = ? WHERE id = ?")
+        .bind(row.updated_at, row.id),
+    );
+    await this.db.batch(stmts);
+  }
+
+  prepareReplaceEligibilityStatements(
+    modelId: string,
+    mode: EligibilityMode,
+    eligibleAccountIds: string[],
+    now: number,
+  ): D1PreparedStatement[] {
+    const stmts: D1PreparedStatement[] = [];
+    if (mode === 'all_accounts') {
+      stmts.push(
+        this.db
+          .prepare("UPDATE models SET eligibility_mode = 'all_accounts', updated_at = ? WHERE id = ?")
+          .bind(now, modelId),
+      );
+      stmts.push(
+        this.db.prepare('DELETE FROM model_account_eligibility WHERE model_id = ?').bind(modelId),
+      );
+      return stmts;
+    }
+
+    for (const accountId of eligibleAccountIds) {
+      stmts.push(
+        this.db
+          .prepare(
+            'INSERT OR IGNORE INTO model_account_eligibility (model_id, account_id, created_at) VALUES (?, ?, ?)',
+          )
+          .bind(modelId, accountId, now),
+      );
+    }
+    if (eligibleAccountIds.length > 0) {
+      const placeholders = eligibleAccountIds.map(() => '?').join(',');
+      stmts.push(
+        this.db
+          .prepare(
+            `DELETE FROM model_account_eligibility
+             WHERE model_id = ? AND account_id NOT IN (${placeholders})`,
+          )
+          .bind(modelId, ...eligibleAccountIds),
+      );
+    } else {
+      // Trigger trg_mae_no_empty_del / trg_models_selected_nonempty_upd will intentionally abort this invalid state
+      stmts.push(
+        this.db.prepare('DELETE FROM model_account_eligibility WHERE model_id = ?').bind(modelId),
+      );
+    }
+    stmts.push(
+      this.db
+        .prepare("UPDATE models SET eligibility_mode = 'selected_accounts', updated_at = ? WHERE id = ?")
+        .bind(now, modelId),
+    );
+    return stmts;
+  }
+
+  async updateEligibility(
+    modelId: string,
+    mode: EligibilityMode,
+    eligibleAccountIds: string[],
+    now: number,
+  ): Promise<void> {
+    const stmts = this.prepareReplaceEligibilityStatements(modelId, mode, eligibleAccountIds, now);
+    await this.db.batch(stmts);
   }
 
   async update(
@@ -118,6 +256,8 @@ export class ModelsRepository {
       display_name: string;
       cost_class: CostClass;
       enabled: number;
+      eligibility_mode?: EligibilityMode;
+      eligible_account_ids?: string[];
       capabilities_json: string;
       context_length: number | null;
       max_output_tokens: number | null;
@@ -125,28 +265,46 @@ export class ModelsRepository {
       updated_at: number;
     },
   ): Promise<void> {
-    await this.db
-      .prepare(
-        `UPDATE models SET
-          group_id = ?, upstream_model_id = ?, display_name = ?, cost_class = ?,
-          enabled = ?, capabilities_json = ?, context_length = ?, max_output_tokens = ?,
-          metadata_json = ?, updated_at = ?
-        WHERE id = ?`,
-      )
-      .bind(
-        patch.group_id,
-        patch.upstream_model_id,
-        patch.display_name,
-        patch.cost_class,
-        patch.enabled,
-        patch.capabilities_json,
-        patch.context_length,
-        patch.max_output_tokens,
-        patch.metadata_json,
-        patch.updated_at,
-        id,
-      )
-      .run();
+    const stmts: D1PreparedStatement[] = [
+      this.db
+        .prepare(
+          `UPDATE models SET
+            group_id = ?, upstream_model_id = ?, display_name = ?, cost_class = ?,
+            enabled = ?, capabilities_json = ?, context_length = ?, max_output_tokens = ?,
+            metadata_json = ?, updated_at = ?
+          WHERE id = ?`,
+        )
+        .bind(
+          patch.group_id,
+          patch.upstream_model_id,
+          patch.display_name,
+          patch.cost_class,
+          patch.enabled,
+          patch.capabilities_json,
+          patch.context_length,
+          patch.max_output_tokens,
+          patch.metadata_json,
+          patch.updated_at,
+          id,
+        ),
+    ];
+
+    if (patch.eligibility_mode !== undefined) {
+      stmts.push(
+        ...this.prepareReplaceEligibilityStatements(
+          id,
+          patch.eligibility_mode,
+          patch.eligible_account_ids ?? [],
+          patch.updated_at,
+        ),
+      );
+    }
+
+    if (stmts.length === 1) {
+      await stmts[0]!.run();
+    } else {
+      await this.db.batch(stmts);
+    }
   }
 
   async delete(id: string): Promise<boolean> {
@@ -161,7 +319,7 @@ export class ModelsRepository {
   async listCandidateMembers(groupPublicIdOrAuto: string): Promise<CandidateModelRow[]> {
     const res = await this.db
       .prepare(
-        `SELECT m.id AS model_row_id, m.upstream_model_id, m.cost_class, m.capabilities_json,
+        `SELECT m.id AS model_row_id, m.upstream_model_id, m.cost_class, m.eligibility_mode, m.capabilities_json,
                 m.max_output_tokens, m.context_length, m.metadata_json,
                 g.id AS group_id, g.public_id, g.required_capabilities_json,
                 p.id AS provider_id, p.name AS provider_name, p.base_url, p.adapter_type,

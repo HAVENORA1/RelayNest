@@ -130,8 +130,8 @@ export class SettingsService {
     };
 
     if (options?.allowBackupKeys && key === 'backup.schema_version') {
-      if (value !== 1) {
-        fail('backup.schema_version must be 1.');
+      if (value !== 1 && value !== 2) {
+        fail('backup.schema_version must be 1 or 2.');
       }
       return;
     }

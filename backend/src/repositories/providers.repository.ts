@@ -282,12 +282,92 @@ export class ProvidersRepository {
   async deleteWithChildren(id: string): Promise<boolean> {
     const existing = await this.findById(id);
     if (!existing) return false;
+    // Order: models (cascades model_account_eligibility after model disappears)
+    // -> credentials (satisfies ON DELETE RESTRICT on accounts)
+    // -> accounts -> providers.
     await this.db.batch([
       this.db.prepare('DELETE FROM models WHERE provider_id = ?').bind(id),
       this.db.prepare('DELETE FROM credentials WHERE provider_id = ?').bind(id),
+      this.db.prepare('DELETE FROM accounts WHERE provider_id = ?').bind(id),
       this.db.prepare('DELETE FROM providers WHERE id = ?').bind(id),
     ]);
     return true;
+  }
+
+  prepareOpenCircuitOnAllAccountsOutageStatement(
+    providerId: string,
+    input: {
+      now: number;
+      fallbackCircuitOpenUntil: number;
+      openAccountCount: number;
+      errorCode: string;
+      requireZeroIntactSiblings?: boolean;
+    },
+  ): D1PreparedStatement {
+    const intactClause = input.requireZeroIntactSiblings
+      ? ` AND NOT EXISTS (
+            SELECT 1 FROM accounts a
+            WHERE a.provider_id = providers.id
+              AND a.enabled = 1
+              AND a.health_status != 'invalid'
+              AND EXISTS (
+                SELECT 1 FROM credentials c
+                WHERE c.account_id = a.id
+                  AND c.enabled = 1
+                  AND c.health_status != 'invalid'
+              )
+              AND (a.circuit_open_until IS NULL OR a.circuit_open_until <= ?)
+          )`
+      : '';
+    const params: unknown[] = [
+      input.openAccountCount,
+      input.now,
+      input.errorCode,
+      providerId,
+      input.now,
+      input.fallbackCircuitOpenUntil,
+      input.now,
+      providerId,
+    ];
+    if (input.requireZeroIntactSiblings) {
+      params.push(input.now);
+    }
+    return this.db
+      .prepare(
+        `UPDATE providers
+         SET health_status = 'cooldown',
+             consecutive_failures = ?,
+             last_failure_at = ?,
+             last_error_code = ?,
+             circuit_open_until = COALESCE(
+               (SELECT MIN(circuit_open_until)
+                FROM accounts
+                WHERE provider_id = ?
+                  AND enabled = 1
+                  AND health_status != 'invalid'
+                  AND circuit_open_until > ?),
+               ?
+             ),
+             updated_at = ?
+         WHERE id = ?${intactClause}`,
+      )
+      .bind(...params);
+  }
+
+  async openCircuitOnAllAccountsOutage(
+    providerId: string,
+    input: {
+      now: number;
+      fallbackCircuitOpenUntil: number;
+      openAccountCount: number;
+      errorCode: string;
+    },
+  ): Promise<boolean> {
+    const res = await this.prepareOpenCircuitOnAllAccountsOutageStatement(providerId, {
+      ...input,
+      requireZeroIntactSiblings: true,
+    }).run();
+    return (res.meta.changes ?? 0) > 0;
   }
 
   async getCounts(): Promise<{
