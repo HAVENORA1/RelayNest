@@ -35,6 +35,7 @@ export class SqliteD1Database implements D1Database {
   unavailable = false;
   failOnPattern: RegExp | null = null;
   private batchTail: Promise<void> = Promise.resolve();
+  private readonly appliedMigrations = new Set<string>();
   stats: WriteStats = {
     totalChanges: 0,
     statementsExecuted: 0,
@@ -56,15 +57,32 @@ export class SqliteD1Database implements D1Database {
     };
   }
 
-  applyMigrations(migrationsDir = path.resolve(process.cwd(), 'migrations')): void {
+  /**
+   * Mirrors Cloudflare D1's one-time-per-file migration runner; supports stopping at `maxFile`
+   * so upgrade tests can populate a realistic pre-migration DB and apply newer migrations next.
+   */
+  applyMigrations(
+    migrationsDir = path.resolve(process.cwd(), 'migrations'),
+    options?: { maxFile?: string },
+  ): string[] {
     const files = fs
       .readdirSync(migrationsDir)
       .filter((f) => f.endsWith('.sql'))
-      .sort();
+      .sort()
+      .filter((f) => (options?.maxFile ? f <= options.maxFile : true));
+    const newlyApplied: string[] = [];
     for (const file of files) {
+      if (this.appliedMigrations.has(file)) continue;
       const sql = fs.readFileSync(path.join(migrationsDir, file), 'utf8');
       this.db.exec(sql);
+      this.appliedMigrations.add(file);
+      newlyApplied.push(file);
     }
+    return newlyApplied;
+  }
+
+  getAppliedMigrations(): string[] {
+    return [...this.appliedMigrations];
   }
 
   private assertAvailable(sql: string): void {
