@@ -17,7 +17,8 @@
 | **Production KV (`KV`)** | **PROVISIONED & BOUND** | `id = "53dc0e432e7849a48c2548d723cedcda"`. |
 | **Edge Rate Limiter (`RATE_LIMITER`)** | **BOUND** | `namespace_id = "1001"`, `limit = 300`, `period = 60` (`diagnostics.bindings.edge_rate_limiter_bound: true`). |
 | **Production Worker Secrets** | **CONFIGURED** | `OWNER_ADMIN_TOKEN_HASH` and `CREDENTIAL_ENCRYPTION_KEY` uploaded to Cloudflare Worker from private GitHub Secrets (`PROD_OWNER_ADMIN_TOKEN_HASH`, `PROD_CREDENTIAL_ENCRYPTION_KEY`); plaintext recovery files kept offline in `~/.config/relaynest/production-secrets/`. |
-| **Live Endpoint Verification** | **PASS** | `GET /health` → `200 ok`; `GET /admin/v1/session` → `authenticated: true`; `GET /admin/v1/diagnostics` → `environment: "production"`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`. |
+| **Live Endpoint Verification** | **PASS** | `GET /health` → `200 ok`; `GET /admin/v1/session` → `authenticated: true`; `GET /admin/v1/diagnostics` → `environment: "production"`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`; `GET /admin/v1/backup/export` & `POST /admin/v1/backup/import?dry_run=true` (`schema_version: 2`, `settings_count: 29`) PASS. |
+| **Security Hardening Settings** | **APPLIED** | `security.provider_host_allowlist = ["openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`, `security.d1_write_guard_enabled = true` verified live via `PATCH` + `GET /admin/v1/settings`. |
 | **Android Release Signing (`HAVENORA1/Tikala`)** | **COMPLETE** | Signed `app-release.apk` (`1bebe8ef...`) & `app-release.aab` (`25b5a937...`) verified in Run [`49191604893`](https://github.com/HAVENORA1/Tikala/actions/runs/49191604893); keystore backed up to Google Drive. |
 
 ---
@@ -40,11 +41,11 @@
 1. **Connect Signed Release APK:**
    - Install `RelayNest_app-release.apk` (`SHA-256 1bebe8ef...`) and connect to `https://relaynest.bhoukal.workers.dev` with the `rna_...` owner admin token in `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
 2. **SSRF Defense-in-Depth (`security.provider_host_allowlist`):**
-   - Set `security.provider_host_allowlist` via **More → Settings** (or `PATCH /admin/v1/settings`) to your approved upstream hostnames (for example `["api.openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`).
+   - Pre-configured live to `["openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`; update under **More → Settings** (or `PATCH /admin/v1/settings`) if adding extra provider domains.
 3. **D1 Free-Plan Write Guard (`security.d1_write_guard_enabled`):**
-   - Enable `security.d1_write_guard_enabled` if expecting high gateway traffic to protect the `100,000` rows_written/day D1 Free Plan cap.
+   - Already enabled (`true`) live to protect the `100,000` `rows_written/day` D1 Free Plan cap.
 4. **Optional Cloudflare Analytics (`CF_ACCOUNT_ID` + `CF_ANALYTICS_TOKEN`):**
-   - Set `CF_ACCOUNT_ID` in `backend/wrangler.toml` and `PROD_CF_ANALYTICS_TOKEN` in GitHub Secrets (with `Account Analytics:Read` permission) if you want live `/admin/v1/hosting/refresh` metrics.
-5. **Initial Clean Backup v2 Snapshot & Secret Recovery:**
-   - Add your Providers, Accounts, encrypted Credentials, Fallback Groups, Models, and issue an `rn_...` gateway key.
-   - Export an initial `GET /admin/v1/backup/export` (`schema_version: 2`) snapshot and back up `~/.config/relaynest/production-secrets/` offline.
+   - Currently skipped/optional; set `CF_ACCOUNT_ID` in `backend/wrangler.toml` and `PROD_CF_ANALYTICS_TOKEN` in GitHub Secrets (with `Account Analytics:Read` permission) later if you want live `/admin/v1/hosting/refresh` metrics.
+5. **AI Provider Onboarding & Backup Refresh:**
+   - Add your Providers, Accounts, encrypted Credentials, Fallback Groups, Models, and issue an `rn_...` gateway key (clean baseline Backup v2 already saved offline in `~/.config/relaynest/production-secrets/clean-baseline-backup-v2.json`; export a fresh snapshot after onboarding providers).
+   - Keep `~/.config/relaynest/production-secrets/` backed up offline alongside your Google Drive keystore copy.
