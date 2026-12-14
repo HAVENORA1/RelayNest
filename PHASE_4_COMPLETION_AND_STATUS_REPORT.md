@@ -12,7 +12,7 @@
 |---|---|---|---|
 | **Stage 4.1** | Live Cloudflare Staging Deploy (`relaynest-staging`, `0005_accounts.sql`, Account Architecture, Stage 7A SSRF/Backup v2, `RATE_LIMITER`, D1 batch rollback, KV) | **PASS** | GitHub Actions Runs [`49130107241`](https://github.com/HAVENORA1/RelayNest/actions/runs/49130107241) & [`49207565938`](https://github.com/HAVENORA1/RelayNest/actions/runs/49207565938) (`main` @ `025b928`, `ALL_STAGING_ACCOUNT_E2E_CHECKS_PASSED` directly on `https://relaynest-staging.bhoukal.workers.dev`; staging cleaned to `0` operational rows) |
 | **Stage 4.2** | Merge `feat/account-architecture` → `main` on `HAVENORA1/RelayNest` & `HAVENORA1/Tikala` + Post-Merge CI | **PASS** | Backend `main` CI Runs [`49133169829`](https://github.com/HAVENORA1/RelayNest/actions/runs/49133169829), [`49192706462`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192706462), [`49207015424`](https://github.com/HAVENORA1/RelayNest/actions/runs/49207015424) PASS; Mobile `main` CI Run [`49133204688`](https://github.com/HAVENORA1/Tikala/actions/runs/49133204688) PASS |
-| **Stage 4.3** | Android Release Keystore Generation + Gradle Release Signing + Signed Release APK & AAB CI Build | **PASS** | GitHub Actions Run [`49191604893`](https://github.com/HAVENORA1/Tikala/actions/runs/49191604893) PASS (`flutter analyze` 0 issues, `125` tests PASS, `app-release.apk` + `app-release.aab` signed & verified with `apksigner` / `jarsigner` / `keytool`) |
+| **Stage 4.3** | Android Release Keystore Generation + Gradle Release Signing + Signed Release APK & AAB CI Build (+ Post-QA Rebuild w/ `85d1086` Fix) | **PASS** | GitHub Actions Runs [`49191604893`](https://github.com/HAVENORA1/Tikala/actions/runs/49191604893) & [`49230580911`](https://github.com/HAVENORA1/Tikala/actions/runs/49230580911) (`6m31s`, `No issues found!`, `125 tests passed.`, APK `60ca8478...` + AAB `849e5afe...` signed & verified with `apksigner` / `jarsigner` / `keytool`) |
 | **Stage 4.4** | Production Prep + Live Provisioning (`relaynest-db` `708abd70-...`, `KV` `53dc0e43-...`, `[[ratelimits]]`, secrets, `production-deploy.yml`) | **PASS** | Preflight Run [`49197356823`](https://github.com/HAVENORA1/RelayNest/actions/runs/49197356823) PASS (`prod_config_ready: true`) |
 | **Stage 4.5** | Live Production D1 Migrations (`0001`–`0005`), Worker Deploy, Secret Provisioning & Read-Only Endpoint Verification | **PASS (LIVE)** | GitHub Actions Runs [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232) (initial deploy) & [`49206496774`](https://github.com/HAVENORA1/RelayNest/actions/runs/49206496774) (`81c0cb0`, `bhoukal.workers.dev` update) PASS; live `https://relaynest.bhoukal.workers.dev` `/health` (`ok`), `/admin/v1/session` (`authenticated: true`), `/admin/v1/diagnostics` (`environment: production`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`), `/admin/v1/accounts` (`[]`) |
 
@@ -58,28 +58,25 @@ Verified live on Cloudflare infrastructure:
 
 ---
 
-## 5. Android Release Signing & Artifacts (Run `49191604893`)
+## 5. Android Release Signing & Artifacts (Latest Run `49230580911` w/ `85d1086` Fix)
 
 - **Signing Certificate (Public Identity Only):**
   - Alias: `relaynest-release` (`PKCS12`, `RSA 2048-bit`, `SHA384withRSA`)
   - Subject DN: `CN=RelayNest, OU=Engineering, O=HAVENORA1`
   - Certificate SHA-256: `96:96:45:73:92:FD:D1:69:88:AD:90:BF:04:A3:1C:69:59:5A:A7:34:B1:3C:9B:82:67:C0:79:1F:26:50:8F:DC`
-- **Verified CI Outputs (`Flutter 3.50.2`, `Dart 3.14.2`):**
-  - `flutter analyze --fatal-infos`: `No issues found! (ran in 11.1s)`
+- **Verified CI Outputs (`Flutter 3.50.2`, `Dart 3.14.2`, Run `49230580911`):**
+  - `flutter analyze --fatal-infos`: `No issues found! (ran in 9.8s)`
   - `flutter test`: `125 tests passed.` (`0` failed, `0` skipped)
-  - **`app-release.apk`:** `54.1MB` (`52M` on disk), SHA-256 `1bebe8ef29667c1ec3608762f6456e8bcc44a6d36e816e7462fd4c14553b23cc`, `apksigner` v2 PASS, CI Artifact ID `16709440168`
-  - **`app-release.aab`:** `53.1MB` (`51M` on disk), SHA-256 `25b5a937fdd177e577531caae91773e6f7e279d28e1fe73947e39aed8202b488`, `jarsigner` + `keytool -printcert` PASS, CI Artifact ID `16708708294`
+  - **`app-release.apk`:** `54.1MB` (`52M` on disk), SHA-256 `60ca84789e46a2be2a83225da090d7031d3f61d8f1423e76aff3f3a1a185ed90`, `apksigner` v2 PASS, CI Artifact ID `16724514232`
+  - **`app-release.aab`:** `53.1MB` (`51M` on disk), SHA-256 `849e5afe649003f98f69793792b9e4aa356b9e0aa9a1d5e927e81602661b228f`, `jarsigner` + `keytool -printcert` PASS, CI Artifact ID `16725590886`
+  - *(Prior baseline Run `49191604893`: APK `1bebe8ef...` Artifact `16709440168`, AAB `25b5a937...` Artifact `16708708294`)*
 
 ---
 
-## 6. Remaining Owner Actions (Post-Deploy App & Provider Onboarding)
+## 6. Project Close-Out Status & Optional Future Steps (QA Tasks 1–14 COMPLETE)
 
-1. **Physical Android App Installation & Connection:**
-   - Install `RelayNest_app-release.apk` (from `/sdcard/Download/00_RelayNest_Phase4/` or CI Artifact `16709440168`) on your Android phone.
-   - Connect using URL `https://relaynest.bhoukal.workers.dev` and the owner `rna_...` token from `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
-   - Verify 5-tab navigation ergonomics, hardware back button, keyboard layout, and `FLAG_SECURE` screenshot blocking on secret screens.
-2. **AI Provider Onboarding & Backup Snapshot (Inside the App):**
-   - Security hardening (`security.provider_host_allowlist` for OpenRouter/Groq/Gemini/Cerebras and `security.d1_write_guard_enabled = true`) is already live in Production; edit the allowlist under **More → Settings** if you add custom upstream hosts. Cloudflare Hosting Analytics (`CF_ACCOUNT_ID` + `PROD_CF_ANALYTICS_TOKEN`) is deferred/optional.
-   - Add your live AI Provider Accounts, encrypted API Keys, Fallback Groups, and Models, issue an `rn_...` Gateway Key, and export an updated Backup v2 JSON after adding providers.
-3. **Offline Recovery Copy:**
-   - Also back up `~/.config/relaynest/production-secrets/` (`owner-admin-token.txt`, `credential-encryption-key.txt`) offline alongside your Google Drive keystore backup.
+1. **Physical QA & Live Groq E2E — COMPLETE (`2026-12-14`):** All 14 interactive device QA tasks passed (all 5 tabs, all 8 `More` screens, Groq + encrypted key + `Test Connection` `215 ms`/`183 ms` + `Reset Health`, `chat-free` + `openai/gpt-oss-20b`, live `/v1/chat/completions` non-stream + stream with `max_tokens: 256`/`temperature: 0.2`, `Usage Analytics`, `Backup v2` dry-run, and `Key Rotation` with `HTTP 401` on revoked key). See `PHASE_4_LIVE_QA_AND_MODEL_PARAMS_FIX_REPORT.md`.
+2. **Optional Owner Actions:**
+   - Install updated `RelayNest_app-release_final.apk` (`Run 49230580911`, Artifact `16724514232`, same cert so it upgrades cleanly in place).
+   - Optionally add additional AI providers (OpenRouter/Gemini/Cerebras) for multi-provider failover, and optionally add `CF_ACCOUNT_ID` + `PROD_CF_ANALYTICS_TOKEN` if Cloudflare Hosting Analytics is desired later.
+   - Keep `~/.config/relaynest/production-secrets/` (`owner-admin-token.txt`, `credential-encryption-key.txt`, `clean-baseline-backup-v2.json`) backed up offline alongside your Google Drive keystore backup.

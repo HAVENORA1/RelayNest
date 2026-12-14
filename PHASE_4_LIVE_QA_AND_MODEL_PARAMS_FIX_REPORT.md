@@ -55,8 +55,14 @@
 
 ---
 
-## 4. Remaining Physical QA Steps
+## 4. Completed Final QA & Release Close-Out (Tasks 11–14 & Run `49230580911`)
 
-- **Task 11:** Check updated `Dashboard`, `More → Usage Analytics & Events`, and `More → Gateway Requests Log` on phone.
-- **Task 12+ (Recommended):** Optional 2nd provider failover test, Backup v2 UI check, and **rotate `My App Key 1` (`rn_QS5C...MXas`)** since the test key was shared in chat.
-- **Release APK Rebuild (Optional After QA Ends):** Re-run `mobile-release.yml` once all physical QA steps finish so the updated `ModelFormScreen` fix (`85d1086`) is baked into the signed `app-release.apk`.
+| Step | Scope | Result | Verified Evidence |
+|---|---|---|---|
+| **Task 11** | Live `Dashboard`, `More → Usage Analytics & Events`, `More → Gateway Requests Log` | **PASS** | User confirmed exact live counts (`5` requests, `4` success / `1` `400`, `778` tokens, `Groq` `HEALTHY`, `0` alerts) |
+| **Task 12** | `Worker Diagnostics`, `Audit Log`, `Backup & Restore (v2 Non-Secret)` Export + Dry-Run | **PASS** | `Dry-Run Validation Passed`: Provider `1`, Account `1`, Group `1`, Model `1`, Eligibility `0`, Settings `29`; zero secrets exported |
+| **Task 13** | Key Rotation (`My App Key 1`) & Old Key Rejection | **PASS** | `rn_QS5C...MXas` revoked (`enabled: false`, `HTTP 401 invalid_api_key` verified live); new `rn_gOzk...ARrk` active (`key.rotate` audit logged) |
+| **Task 14** | `Routing → Policy`, `System Settings`, `Alerts & Thresholds`, `Hosting & Cloudflare Monitor` | **PASS** | All 4 screens verified clean; `Hosting & Cloudflare Monitor` screenshot verified `Plan Declarations: Free`, `UNAVAILABLE` CF API cards (deferred token), `Local Gateway Requests Today: 5 requests (STALE)`, and `Pre-Auth Isolate Diagnostic: 1 requests (TEMPORARY)` *(minor cosmetic note: `since 1970-01-01T00:00:00.000Z` when isolate `startedAt` is `0`)* |
+| **Final Release Rebuild** | Signed `app-release.apk` & `app-release.aab` (`85d1086` / `24e7648`) | **PASS** | GitHub Actions Run [`49230580911`](https://github.com/HAVENORA1/Tikala/actions/runs/49230580911) (`6m31s`, `No issues found! (ran in 9.8s)`, `125 tests passed.`, same `CN=RelayNest` cert SHA-256 `96:96:45:...`): APK `54.1MB` / SHA-256 `60ca84789e46a2be2a83225da090d7031d3f61d8f1423e76aff3f3a1a185ed90` (Artifact `16724514232`, `apksigner` v2 PASS); AAB `53.1MB` / SHA-256 `849e5afe649003f98f69793792b9e4aa356b9e0aa9a1d5e927e81602661b228f` (Artifact `16725590886`, `jarsigner` PASS) |
+
+- **Remaining Optional Owner Actions:** Install updated `RelayNest_app-release_final.apk` (`Run 49230580911`, same signing key so it upgrades in place), optionally add extra AI providers (OpenRouter/Gemini/Cerebras) for multi-provider failover, optionally enable `CF_ANALYTICS_TOKEN`, and keep `~/.config/relaynest/production-secrets/` backed up offline alongside Google Drive keystore backup.
