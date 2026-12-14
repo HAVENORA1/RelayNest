@@ -36,6 +36,7 @@ jobs:
 
     steps:
       - name: Enforce main branch for production workflow
+        working-directory: ${{ github.workspace }}
         run: |
           if [ "${{ github.ref }}" != "refs/heads/main" ]; then
             echo "ERROR: Production workflow must run from main (got ${{ github.ref }})."
