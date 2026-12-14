@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-14
 - **Prepared For:** Owner Review & External ChatGPT Verification (`docs-only`, zero secrets)
-- **Overall Phase 4 Status:** **Stages 4.1–4.4 COMPLETE** (Staging Live-Verified, Both Repos Merged to `main`, Android Release Signing + Signed APK/AAB Verified, Production Prep & Gated Workflow Ready; Live Production Deploy Pending Owner Provisioning)
+- **Overall Phase 4 Status:** **COMPLETE & LIVE IN PRODUCTION** (`https://relaynest.test33y.workers.dev` live with `0005_accounts.sql`, signed Android APK & AAB built and verified, both repos merged on `main`)
 
 ---
 
@@ -11,40 +11,52 @@
 | Phase 4 Stage | Scope | Status | Authoritative Evidence |
 |---|---|---|---|
 | **Stage 4.1** | Live Cloudflare Staging Deploy (`relaynest-staging`, `0005_accounts.sql`, Account Architecture, Stage 7A SSRF/Backup v2, `RATE_LIMITER`, D1 batch rollback, KV) | **PASS** | GitHub Actions Run [`49130107241`](https://github.com/HAVENORA1/RelayNest/actions/runs/49130107241) (`ALL_STAGING_ACCOUNT_E2E_CHECKS_PASSED` on `https://relaynest-staging.test33y.workers.dev`) |
-| **Stage 4.2** | Merge `feat/account-architecture` → `main` on `HAVENORA1/RelayNest` & `HAVENORA1/Tikala` + Post-Merge CI | **PASS** | Backend `main` CI Run [`49133169829`](https://github.com/HAVENORA1/RelayNest/actions/runs/49133169829) PASS (`ded9843` → [`49192015942`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192015942) → [`49192105347`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192105347) PASS); Mobile `main` CI Run [`49133204688`](https://github.com/HAVENORA1/Tikala/actions/runs/49133204688) PASS |
+| **Stage 4.2** | Merge `feat/account-architecture` → `main` on `HAVENORA1/RelayNest` & `HAVENORA1/Tikala` + Post-Merge CI | **PASS** | Backend `main` CI Runs [`49133169829`](https://github.com/HAVENORA1/RelayNest/actions/runs/49133169829), [`49192706462`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192706462) PASS; Mobile `main` CI Run [`49133204688`](https://github.com/HAVENORA1/Tikala/actions/runs/49133204688) PASS |
 | **Stage 4.3** | Android Release Keystore Generation + Gradle Release Signing + Signed Release APK & AAB CI Build | **PASS** | GitHub Actions Run [`49191604893`](https://github.com/HAVENORA1/Tikala/actions/runs/49191604893) PASS (`flutter analyze` 0 issues, `125` tests PASS, `app-release.apk` + `app-release.aab` signed & verified with `apksigner` / `jarsigner` / `keytool`) |
-| **Stage 4.4** | Production Prep (`production-deploy.yml` fail-closed gated workflow + `PRODUCTION_DEPLOYMENT_RUNBOOK.md` + Preflight CI) | **PASS (Ready for Owner Provisioning)** | GitHub Actions Run [`49192106638`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192106638) PASS (`14` Node files / `66` tests, `1` `workerd` file / `5` tests, Wrangler dry-run `703.50 KiB / gzip: 129.18 KiB`, `prod_config_ready: false` fail-closed guard verified) |
+| **Stage 4.4** | Production Prep + Live Provisioning (`relaynest-db` `708abd70-...`, `KV` `53dc0e43-...`, `[[ratelimits]]`, secrets, `production-deploy.yml`) | **PASS** | Preflight Run [`49197356823`](https://github.com/HAVENORA1/RelayNest/actions/runs/49197356823) PASS (`prod_config_ready: true`) |
+| **Stage 4.5** | Live Production D1 Migrations (`0001`–`0005`), Worker Deploy, Secret Provisioning & Read-Only Endpoint Verification | **PASS (LIVE)** | GitHub Actions Run [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232) PASS; live `https://relaynest.test33y.workers.dev` `/health` (`ok`), `/admin/v1/session` (`authenticated: true`), `/admin/v1/diagnostics` (`environment: production`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`), `/admin/v1/accounts` (`[]`) |
 
 ---
 
 ## 2. Repository, Branch & Immutable Baseline State
 
 - **Backend (`HAVENORA1/RelayNest`, Public):**
-  - Default branch `main` holds all Phase 0–4 runtime code, migrations (`0001`–`0005`), staging E2E harness (`.github/workflows/staging-verify.yml` + `backend/scripts/staging-account-e2e.mjs`), and production deploy workflow + runbook (`.github/workflows/production-deploy.yml` + `PRODUCTION_DEPLOYMENT_RUNBOOK.md`).
+  - Default branch `main` holds all Phase 0–4 runtime code, migrations (`0001`–`0005`), staging E2E harness (`.github/workflows/staging-verify.yml` + `backend/scripts/staging-account-e2e.mjs`), production `backend/wrangler.toml`, `.github/workflows/production-deploy.yml`, and `PRODUCTION_DEPLOYMENT_RUNBOOK.md`.
   - **Immutable protected files preserved:**
     - `docs/00-master-spec.md` SHA-256: `cd563628a2f70467258a357a45fc02c19390159953bb8a6558793975471ef1ef` (0 changes).
     - `backend/migrations/0001_init.sql` through `0004_d1_write_budget.sql` byte-for-byte unchanged (`git diff` empty).
 - **Android (`HAVENORA1/Tikala`, Private):**
   - Default branch `main` holds all Flutter Stages 0–7 + Account Architecture UI, Gradle release signing configuration (`mobile/android/app/build.gradle.kts`), debug CI (`.github/workflows/mobile-ci.yml`), and signed release workflow (`.github/workflows/mobile-release.yml`).
-  - **Release signing secrets:** Stored privately in `HAVENORA1/Tikala` GitHub Actions Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) and backed up locally outside git (`~/.config/relaynest/android-signing/`). Zero keystores or passwords committed to any repo.
+  - **Release signing secrets:** Stored privately in `HAVENORA1/Tikala` GitHub Actions Secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`), locally in `~/.config/relaynest/android-signing/`, and backed up by owner to Google Drive. Zero keystores or passwords committed to any repo.
 
 ---
 
-## 3. Live Staging Verification Details (Run `49130107241`)
+## 3. Live Production Verification Details (Run `49198873232`)
+
+- **Production Worker URL:** `https://relaynest.test33y.workers.dev`
+- **Production D1 (`relaynest-db`):** `708abd70-6798-455f-907e-0178840b7285` (`0001_init.sql` through `0005_accounts.sql` applied; 5 SQLite invariant triggers verified)
+- **Production KV (`KV`):** `53dc0e432e7849a48c2548d723cedcda`
+- **Edge `RATE_LIMITER`:** `namespace_id = "1001"`, `limit = 300`, `period = 60`
+- **Production Worker Secrets:** `OWNER_ADMIN_TOKEN_HASH` and `CREDENTIAL_ENCRYPTION_KEY` set via `wrangler secret put` from private GitHub Secrets (plaintext `rna_...` admin token and AES-256-GCM key stored strictly in `~/.config/relaynest/production-secrets/` `chmod 600`; zero secrets printed to logs or repos)
+- **Verified Live Endpoints (`2026-12-14T02:31Z`):**
+  - `GET /health` → `200` `{"status":"ok","version":"0.1.0",...}`
+  - `GET /admin/v1/session` → `200` `{"data":{"authenticated":true,"role":"owner","app_version":"0.1.0","environment":"production",...}}`
+  - `GET /admin/v1/diagnostics` → `200` (`d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `analytics_configured: false`, `encryption: { active_version: 1, available_versions: [1] }`)
+  - `GET /admin/v1/accounts` → `200` `{"data":[]}`
+
+---
+
+## 4. Live Staging Verification Details (Run `49130107241`)
 
 Target Worker: `https://relaynest-staging.test33y.workers.dev` (`relaynest-db-staging`, KV `da6b62e6f1d946bd95a5526730ad1541`)
 
 Verified live on Cloudflare infrastructure:
-1. **D1 Migration `0005_accounts.sql` + Schema Invariants:** Applied cleanly (`0001`–`0005` present in `d1_migrations`); verified `credentials.account_id`, `models.eligibility_mode`, `usage_daily.account_bucket`, `routing_policies.max_per_provider_attempts`, `settings['backup.schema_version'] = '2'`, all 5 SQLite invariant triggers (`trg_mae_same_provider_ins`, `trg_mae_same_provider_upd`, `trg_models_selected_nonempty_ins`, `trg_models_selected_nonempty_upd`, `trg_mae_no_empty_del`), `UPDATE RETURNING`, and `FOREIGN KEY` enforcement.
-2. **Edge Security & Diagnostics:** `/health` (`200 ok`), `RATE_LIMITER` (`5 req / 10s` burst allow `200` + deny `429 rate_limited` + window recovery `200`), `/admin/v1/diagnostics`, `/admin/v1/hosting`, atomic `PATCH /admin/v1/settings`.
-3. **Account Architecture & AES-256-GCM Credentials:** Provider CRUD, Account CRUD, duplicate label `409`, encrypted credential creation (`account_id` bound, zero secret/ciphertext leakage in reads), same-provider credential reassignment (`200`), cross-provider reassignment rejection (`422`).
-4. **Model Eligibility, Guarded Delete & SSRF Hardening:** `selected_accounts` model creation & listing, unguarded sole-eligible-account delete rejection (`409`), Stage 7A `ModelService.testAvailability` SSRF allowlist rejection (`422`, 0 outbound calls), atomic guarded delete (`?reassign_to_account_id=...&transfer_model_eligibility=true` → `200`).
-5. **Routing, Usage, Quotas & Backup v2:** `PATCH /admin/v1/routing` (`max_per_provider_attempts: 1..5`), `GET /admin/v1/usage/summary?group_by=account`, `GET /admin/v1/quotas`, `GET /admin/v1/backup/export` (`schema_version: 2`, `credential_restore_supported: false`), `backup.export` audit `safe_metadata.schema_version === 2`, dry-run v2 import (`200`), failed `db.batch()` rollback check (`StagingShouldRollback` + `acct_staging_rollback_probe` rolled back cleanly).
-6. **Gateway & KV Cache + Clean Restoration:** Temporary `rn_` key + `GET /v1/models` (`200`), Cloudflare KV `models:public:v1` (`"object":"list"`), Wrangler KV put/get/delete/empty list, and complete API + SQL cleanup leaving staging clean (`0` operational rows, `29` `settings` rows).
+1. **D1 Migration `0005_accounts.sql` + Schema Invariants:** Applied cleanly (`0001`–`0005` present); verified `credentials.account_id`, `models.eligibility_mode`, `usage_daily.account_bucket`, `routing_policies.max_per_provider_attempts`, `settings['backup.schema_version'] = '2'`, all 5 SQLite triggers, `UPDATE RETURNING`, and `FOREIGN KEY` enforcement.
+2. **Edge Security, Account Architecture, SSRF, Backup v2 & KV:** `/health`, `RATE_LIMITER` (`200` → `429` → `200`), Account CRUD + dup `409`, AES-256-GCM credential encryption & same-provider reassignment + cross-provider `422`, `selected_accounts` eligibility + unguarded delete `409`, Stage 7A SSRF allowlist `422`, guarded delete transfer, `max_per_provider_attempts`, `usage/summary?group_by=account`, `quotas`, Backup v2 + audit `schema_version: 2` + `db.batch()` rollback, `/v1/models` + KV `models:public:v1`, and clean staging restoration (`0` operational rows, `29` `settings` rows).
 
 ---
 
-## 4. Android Release Signing & Artifacts (Run `49191604893`)
+## 5. Android Release Signing & Artifacts (Run `49191604893`)
 
 - **Signing Certificate (Public Identity Only):**
   - Alias: `relaynest-release` (`PKCS12`, `RSA 2048-bit`, `SHA384withRSA`)
@@ -53,30 +65,20 @@ Verified live on Cloudflare infrastructure:
 - **Verified CI Outputs (`Flutter 3.50.2`, `Dart 3.14.2`):**
   - `flutter analyze --fatal-infos`: `No issues found! (ran in 11.1s)`
   - `flutter test`: `125 tests passed.` (`0` failed, `0` skipped)
-  - **`app-release.apk`:** `54.1MB` (`52M` file size), SHA-256 `1bebe8ef29667c1ec3608762f6456e8bcc44a6d36e816e7462fd4c14553b23cc`, `apksigner` `Verified using v2 scheme: true`, CI Artifact ID `16709440168` (`25,206,134` bytes compressed)
-  - **`app-release.aab`:** `53.1MB` (`51M` file size), SHA-256 `25b5a937fdd177e577531caae91773e6f7e279d28e1fe73947e39aed8202b488`, `jarsigner` `jar verified.` & `keytool -printcert` matching `96:96:45:...`, CI Artifact ID `16708708294` (`52,942,458` bytes compressed)
+  - **`app-release.apk`:** `54.1MB` (`52M` on disk), SHA-256 `1bebe8ef29667c1ec3608762f6456e8bcc44a6d36e816e7462fd4c14553b23cc`, `apksigner` v2 PASS, CI Artifact ID `16709440168`
+  - **`app-release.aab`:** `53.1MB` (`51M` on disk), SHA-256 `25b5a937fdd177e577531caae91773e6f7e279d28e1fe73947e39aed8202b488`, `jarsigner` + `keytool -printcert` PASS, CI Artifact ID `16708708294`
 
 ---
 
-## 5. What Is Working vs. What Remains (Next Steps for Owner)
+## 6. Remaining Owner Actions (Post-Deploy App & Provider Onboarding)
 
-### Working & Ready Now
-- Complete RelayNest Cloudflare Worker backend on `main` (Hono + D1 + KV + AES-256-GCM + D1 write budget guard + Account-first 3-tier routing + Backup v2 + SSRF hardening)
-- Live verified `relaynest-staging` Cloudflare Worker + `0005_accounts.sql` D1 schema
-- Complete Flutter Android Admin App on `main` (`125/125` tests, `0` analyzer issues) with automated signed release APK + AAB pipeline
-- Gated production deploy workflow (`.github/workflows/production-deploy.yml`) + complete runbook (`PRODUCTION_DEPLOYMENT_RUNBOOK.md`)
-
-### Remaining Owner Actions Before Production Go-Live
-1. **Provision Production Cloudflare Bindings (`HAVENORA1/RelayNest`):**
-   - Run `wrangler d1 create relaynest-db` and `wrangler kv namespace create KV`.
-   - Replace `00000000-...` placeholder IDs in top-level `backend/wrangler.toml`, set `PUBLIC_BASE_URL`, optionally set `CF_ACCOUNT_ID`, and uncomment `[[ratelimits]]` (`limit = 300, period = 60`).
-2. **Set Production Worker Secrets (Never Committed):**
-   - `OWNER_ADMIN_TOKEN_HASH` (SHA-256 of newly generated `rna_...` owner admin token)
-   - `CREDENTIAL_ENCRYPTION_KEY` (newly generated 32-byte base64 AES-256-GCM key)
-   - Optional `CF_ANALYTICS_TOKEN` (Account Analytics:Read)
-3. **Trigger Production Deployment:**
-   - Run `.github/workflows/production-deploy.yml` with `mode: deploy_production` and `confirm_production_deploy: DEPLOY_PRODUCTION` (followed by `/health` and `/admin/v1/diagnostics` verification).
-4. **Physical Android Device E2E Smoke Test & Upstream Onboarding:**
-   - Install signed `app-release.apk` (`Artifact 16709440168`) on a physical Android phone, verify `FLAG_SECURE`, 5-tab navigation ergonomics, hardware back behavior, and live connection to your Worker (`rna_...`), configure `security.provider_host_allowlist`, add real AI provider credentials/accounts/models, and issue an `rn_...` gateway key.
-5. **Back Up Local Signing Keystore Safely:**
-   - Copy `~/.config/relaynest/android-signing/relaynest-release.jks` and `key.properties` to an encrypted offline backup (loss of the upload/release keystore prevents future Play Store updates for the same `applicationId`).
+1. **Physical Android App Installation & Connection:**
+   - Install `RelayNest_app-release.apk` (from `/sdcard/Download/00_RelayNest_Phase4/` or CI Artifact `16709440168`) on your Android phone.
+   - Connect using URL `https://relaynest.test33y.workers.dev` and the owner `rna_...` token from `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
+   - Verify 5-tab navigation ergonomics, hardware back button, keyboard layout, and `FLAG_SECURE` screenshot blocking on secret screens.
+2. **Production Hardening & Upstream Onboarding (Inside the App):**
+   - Set `security.provider_host_allowlist` (e.g., `["api.openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`) under **More → Settings**.
+   - Optionally enable `security.d1_write_guard_enabled` if high gateway traffic is expected, and optionally configure `CF_ACCOUNT_ID` + `CF_ANALYTICS_TOKEN` if Cloudflare Hosting Analytics refresh is desired.
+   - Add live AI Provider Accounts, encrypted API Keys, Fallback Groups, and Models, issue an `rn_...` Gateway Key, and export an initial clean Backup v2 JSON.
+3. **Offline Recovery Copy:**
+   - Also back up `~/.config/relaynest/production-secrets/` (`owner-admin-token.txt`, `credential-encryption-key.txt`) offline alongside your Google Drive keystore backup.
