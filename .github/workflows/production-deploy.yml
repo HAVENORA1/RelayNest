@@ -121,13 +121,6 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      - name: Verify production Worker secrets are configured before deploying
-        run: |
-          set -euo pipefail
-          SECRETS_OUT=$(pnpm exec wrangler secret list 2>&1)
-          echo "$SECRETS_OUT" | grep -q "OWNER_ADMIN_TOKEN_HASH"
-          echo "$SECRETS_OUT" | grep -q "CREDENTIAL_ENCRYPTION_KEY"
-
       - name: Apply D1 Migrations 0001-0005 to Production D1
         run: |
           yes | pnpm exec wrangler d1 migrations apply relaynest-db --remote
@@ -145,15 +138,44 @@ jobs:
             echo "$TRIG_OUT" | grep -q "$trig"
           done
 
-      - name: Deploy Production Worker
+      - name: Deploy Production Worker and Provision Secrets
         id: deploy
+        env:
+          PROD_OWNER_ADMIN_TOKEN_HASH: ${{ secrets.PROD_OWNER_ADMIN_TOKEN_HASH }}
+          PROD_CREDENTIAL_ENCRYPTION_KEY: ${{ secrets.PROD_CREDENTIAL_ENCRYPTION_KEY }}
+          PROD_CF_ANALYTICS_TOKEN: ${{ secrets.PROD_CF_ANALYTICS_TOKEN }}
         run: |
           set -euo pipefail
+          if [ -n "$PROD_OWNER_ADMIN_TOKEN_HASH" ]; then
+            echo "::add-mask::$PROD_OWNER_ADMIN_TOKEN_HASH"
+          fi
+          if [ -n "$PROD_CREDENTIAL_ENCRYPTION_KEY" ]; then
+            echo "::add-mask::$PROD_CREDENTIAL_ENCRYPTION_KEY"
+          fi
+          if [ -n "$PROD_CF_ANALYTICS_TOKEN" ]; then
+            echo "::add-mask::$PROD_CF_ANALYTICS_TOKEN"
+          fi
+
           DEPLOY_OUT=$(pnpm exec wrangler deploy 2>&1)
           echo "$DEPLOY_OUT"
           PROD_URL=$(echo "$DEPLOY_OUT" | grep -Eo 'https://relaynest\.[^[:space:]]+\.workers\.dev' | head -n 1)
           echo "PROD_URL=$PROD_URL" >> "$GITHUB_ENV"
           test -n "$PROD_URL"
+
+          if [ -n "$PROD_OWNER_ADMIN_TOKEN_HASH" ]; then
+            printf '%s' "$PROD_OWNER_ADMIN_TOKEN_HASH" | pnpm exec wrangler secret put OWNER_ADMIN_TOKEN_HASH
+          fi
+          if [ -n "$PROD_CREDENTIAL_ENCRYPTION_KEY" ]; then
+            printf '%s' "$PROD_CREDENTIAL_ENCRYPTION_KEY" | pnpm exec wrangler secret put CREDENTIAL_ENCRYPTION_KEY
+          fi
+          if [ -n "$PROD_CF_ANALYTICS_TOKEN" ]; then
+            printf '%s' "$PROD_CF_ANALYTICS_TOKEN" | pnpm exec wrangler secret put CF_ANALYTICS_TOKEN
+          fi
+
+          SECRETS_OUT=$(pnpm exec wrangler secret list 2>&1)
+          echo "$SECRETS_OUT"
+          echo "$SECRETS_OUT" | grep -q "OWNER_ADMIN_TOKEN_HASH"
+          echo "$SECRETS_OUT" | grep -q "CREDENTIAL_ENCRYPTION_KEY"
 
       - name: Verify Production /health endpoint (read-only)
         run: |
