@@ -2,7 +2,7 @@
 
 - **Updated:** 2026-12-14
 - **Target Branch:** `HAVENORA1/RelayNest` `main`
-- **Live Production Worker:** `https://relaynest.test33y.workers.dev`
+- **Live Production Worker:** `https://relaynest.bhoukal.workers.dev`
 - **Target Plan:** Cloudflare Workers Free Plan (`workers.dev`, D1, KV)
 - **Migrations Applied:** `0001_init.sql` through `0005_accounts.sql`
 
@@ -12,7 +12,7 @@
 
 | Component | Status | Verified Details |
 |---|---|---|
-| **Backend Codebase (`main`)** | **LIVE** | Deployed from `HAVENORA1/RelayNest` `main` via Run [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232). |
+| **Backend Codebase (`main`)** | **LIVE** | Deployed from `HAVENORA1/RelayNest` `main` via Run [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232) and updated to `bhoukal.workers.dev` (`81c0cb0`) via Run [`49206496774`](https://github.com/HAVENORA1/RelayNest/actions/runs/49206496774). |
 | **Production D1 (`relaynest-db`)** | **PROVISIONED & MIGRATED** | `database_id = "708abd70-6798-455f-907e-0178840b7285"`; `0001`–`0005` migrations and 5 SQLite triggers verified. |
 | **Production KV (`KV`)** | **PROVISIONED & BOUND** | `id = "53dc0e432e7849a48c2548d723cedcda"`. |
 | **Edge Rate Limiter (`RATE_LIMITER`)** | **BOUND** | `namespace_id = "1001"`, `limit = 300`, `period = 60` (`diagnostics.bindings.edge_rate_limiter_bound: true`). |
@@ -25,7 +25,7 @@
 ## 2. Re-Deploying Future Updates via GitHub Actions (`production-deploy.yml`)
 
 1. Run preflight first (`mode: preflight_only`) to verify typecheck, Node tests, `workerd` tests, Wrangler dry-run, and `prod_config_ready == true`.
-2. Deploy updates to `https://relaynest.test33y.workers.dev`:
+2. Deploy updates to `https://relaynest.bhoukal.workers.dev`:
    ```bash
    gh workflow run production-deploy.yml -R HAVENORA1/RelayNest --ref main \
      -f mode=deploy_production \
@@ -38,7 +38,7 @@
 ## 3. Post-Deploy Owner Checklist (Inside RelayNest Mobile App)
 
 1. **Connect Signed Release APK:**
-   - Install `RelayNest_app-release.apk` (`SHA-256 1bebe8ef...`) and connect to `https://relaynest.test33y.workers.dev` with the `rna_...` owner admin token in `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
+   - Install `RelayNest_app-release.apk` (`SHA-256 1bebe8ef...`) and connect to `https://relaynest.bhoukal.workers.dev` with the `rna_...` owner admin token in `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
 2. **SSRF Defense-in-Depth (`security.provider_host_allowlist`):**
    - Set `security.provider_host_allowlist` via **More → Settings** (or `PATCH /admin/v1/settings`) to your approved upstream hostnames (for example `["api.openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`).
 3. **D1 Free-Plan Write Guard (`security.d1_write_guard_enabled`):**

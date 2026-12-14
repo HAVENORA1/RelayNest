@@ -2,7 +2,7 @@
 
 - **Date:** 2026-12-14
 - **Prepared For:** Owner Review & External ChatGPT Verification (`docs-only`, zero secrets)
-- **Overall Phase 4 Status:** **COMPLETE & LIVE IN PRODUCTION** (`https://relaynest.test33y.workers.dev` live with `0005_accounts.sql`, signed Android APK & AAB built and verified, both repos merged on `main`)
+- **Overall Phase 4 Status:** **COMPLETE & LIVE IN PRODUCTION** (`https://relaynest.bhoukal.workers.dev` live with `0005_accounts.sql`, signed Android APK & AAB built and verified, both repos merged on `main`)
 
 ---
 
@@ -10,11 +10,11 @@
 
 | Phase 4 Stage | Scope | Status | Authoritative Evidence |
 |---|---|---|---|
-| **Stage 4.1** | Live Cloudflare Staging Deploy (`relaynest-staging`, `0005_accounts.sql`, Account Architecture, Stage 7A SSRF/Backup v2, `RATE_LIMITER`, D1 batch rollback, KV) | **PASS** | GitHub Actions Run [`49130107241`](https://github.com/HAVENORA1/RelayNest/actions/runs/49130107241) (`ALL_STAGING_ACCOUNT_E2E_CHECKS_PASSED` on `https://relaynest-staging.test33y.workers.dev`) |
+| **Stage 4.1** | Live Cloudflare Staging Deploy (`relaynest-staging`, `0005_accounts.sql`, Account Architecture, Stage 7A SSRF/Backup v2, `RATE_LIMITER`, D1 batch rollback, KV) | **PASS** | GitHub Actions Run [`49130107241`](https://github.com/HAVENORA1/RelayNest/actions/runs/49130107241) (`ALL_STAGING_ACCOUNT_E2E_CHECKS_PASSED` on historical `https://relaynest-staging.test33y.workers.dev`; subdomain renamed 2026-12-14 to `https://relaynest-staging.bhoukal.workers.dev`, `/health` `200` verified) |
 | **Stage 4.2** | Merge `feat/account-architecture` → `main` on `HAVENORA1/RelayNest` & `HAVENORA1/Tikala` + Post-Merge CI | **PASS** | Backend `main` CI Runs [`49133169829`](https://github.com/HAVENORA1/RelayNest/actions/runs/49133169829), [`49192706462`](https://github.com/HAVENORA1/RelayNest/actions/runs/49192706462) PASS; Mobile `main` CI Run [`49133204688`](https://github.com/HAVENORA1/Tikala/actions/runs/49133204688) PASS |
 | **Stage 4.3** | Android Release Keystore Generation + Gradle Release Signing + Signed Release APK & AAB CI Build | **PASS** | GitHub Actions Run [`49191604893`](https://github.com/HAVENORA1/Tikala/actions/runs/49191604893) PASS (`flutter analyze` 0 issues, `125` tests PASS, `app-release.apk` + `app-release.aab` signed & verified with `apksigner` / `jarsigner` / `keytool`) |
 | **Stage 4.4** | Production Prep + Live Provisioning (`relaynest-db` `708abd70-...`, `KV` `53dc0e43-...`, `[[ratelimits]]`, secrets, `production-deploy.yml`) | **PASS** | Preflight Run [`49197356823`](https://github.com/HAVENORA1/RelayNest/actions/runs/49197356823) PASS (`prod_config_ready: true`) |
-| **Stage 4.5** | Live Production D1 Migrations (`0001`–`0005`), Worker Deploy, Secret Provisioning & Read-Only Endpoint Verification | **PASS (LIVE)** | GitHub Actions Run [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232) PASS; live `https://relaynest.test33y.workers.dev` `/health` (`ok`), `/admin/v1/session` (`authenticated: true`), `/admin/v1/diagnostics` (`environment: production`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`), `/admin/v1/accounts` (`[]`) |
+| **Stage 4.5** | Live Production D1 Migrations (`0001`–`0005`), Worker Deploy, Secret Provisioning & Read-Only Endpoint Verification | **PASS (LIVE)** | GitHub Actions Runs [`49198873232`](https://github.com/HAVENORA1/RelayNest/actions/runs/49198873232) (initial deploy) & [`49206496774`](https://github.com/HAVENORA1/RelayNest/actions/runs/49206496774) (`81c0cb0`, `bhoukal.workers.dev` update) PASS; live `https://relaynest.bhoukal.workers.dev` `/health` (`ok`), `/admin/v1/session` (`authenticated: true`), `/admin/v1/diagnostics` (`environment: production`, `d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `encryption.available_versions: [1]`), `/admin/v1/accounts` (`[]`) |
 
 ---
 
@@ -31,14 +31,14 @@
 
 ---
 
-## 3. Live Production Verification Details (Run `49198873232`)
+## 3. Live Production Verification Details (Runs `49198873232` & `49206496774`)
 
-- **Production Worker URL:** `https://relaynest.test33y.workers.dev`
+- **Production Worker URL:** `https://relaynest.bhoukal.workers.dev` *(subdomain updated from `test33y.workers.dev` on 2026-12-14)*
 - **Production D1 (`relaynest-db`):** `708abd70-6798-455f-907e-0178840b7285` (`0001_init.sql` through `0005_accounts.sql` applied; 5 SQLite invariant triggers verified)
 - **Production KV (`KV`):** `53dc0e432e7849a48c2548d723cedcda`
 - **Edge `RATE_LIMITER`:** `namespace_id = "1001"`, `limit = 300`, `period = 60`
 - **Production Worker Secrets:** `OWNER_ADMIN_TOKEN_HASH` and `CREDENTIAL_ENCRYPTION_KEY` set via `wrangler secret put` from private GitHub Secrets (plaintext `rna_...` admin token and AES-256-GCM key stored strictly in `~/.config/relaynest/production-secrets/` `chmod 600`; zero secrets printed to logs or repos)
-- **Verified Live Endpoints (`2026-12-14T02:31Z`):**
+- **Verified Live Endpoints (`2026-12-14T03:38Z` after Run `49206496774` on `81c0cb0`):**
   - `GET /health` → `200` `{"status":"ok","version":"0.1.0",...}`
   - `GET /admin/v1/session` → `200` `{"data":{"authenticated":true,"role":"owner","app_version":"0.1.0","environment":"production",...}}`
   - `GET /admin/v1/diagnostics` → `200` (`d1_configured: true`, `kv_configured: true`, `edge_rate_limiter_bound: true`, `analytics_configured: false`, `encryption: { active_version: 1, available_versions: [1] }`)
@@ -48,7 +48,7 @@
 
 ## 4. Live Staging Verification Details (Run `49130107241`)
 
-Target Worker: `https://relaynest-staging.test33y.workers.dev` (`relaynest-db-staging`, KV `da6b62e6f1d946bd95a5526730ad1541`)
+Historical `Run 49130107241` target Worker: `https://relaynest-staging.test33y.workers.dev` (renamed 2026-12-14 to `https://relaynest-staging.bhoukal.workers.dev`, `/health` `200` verified; `relaynest-db-staging`, KV `da6b62e6f1d946bd95a5526730ad1541`)
 
 Verified live on Cloudflare infrastructure:
 1. **D1 Migration `0005_accounts.sql` + Schema Invariants:** Applied cleanly (`0001`–`0005` present); verified `credentials.account_id`, `models.eligibility_mode`, `usage_daily.account_bucket`, `routing_policies.max_per_provider_attempts`, `settings['backup.schema_version'] = '2'`, all 5 SQLite triggers, `UPDATE RETURNING`, and `FOREIGN KEY` enforcement.
@@ -74,7 +74,7 @@ Verified live on Cloudflare infrastructure:
 
 1. **Physical Android App Installation & Connection:**
    - Install `RelayNest_app-release.apk` (from `/sdcard/Download/00_RelayNest_Phase4/` or CI Artifact `16709440168`) on your Android phone.
-   - Connect using URL `https://relaynest.test33y.workers.dev` and the owner `rna_...` token from `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
+   - Connect using URL `https://relaynest.bhoukal.workers.dev` and the owner `rna_...` token from `~/.config/relaynest/production-secrets/owner-admin-token.txt`.
    - Verify 5-tab navigation ergonomics, hardware back button, keyboard layout, and `FLAG_SECURE` screenshot blocking on secret screens.
 2. **Production Hardening & Upstream Onboarding (Inside the App):**
    - Set `security.provider_host_allowlist` (e.g., `["api.openrouter.ai", "api.groq.com", "generativelanguage.googleapis.com", "api.cerebras.ai"]`) under **More → Settings**.
