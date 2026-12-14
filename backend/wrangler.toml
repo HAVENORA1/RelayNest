@@ -4,7 +4,7 @@ compatibility_date = "2026-03-01"
 
 [vars]
 ENVIRONMENT = "production"
-PUBLIC_BASE_URL = "https://relaynest.test33y.workers.dev"
+PUBLIC_BASE_URL = "https://relaynest.bhoukal.workers.dev"
 # Optional Cloudflare Account ID for Account Analytics:Read metrics
 # CF_ACCOUNT_ID = ""
 
