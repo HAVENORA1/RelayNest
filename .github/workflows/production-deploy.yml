@@ -98,6 +98,7 @@ jobs:
 
     steps:
       - name: Fail closed if production wrangler.toml bindings or Cloudflare secrets are not ready
+        working-directory: ${{ github.workspace }}
         run: |
           set -euo pipefail
           if [ "${{ needs.production-preflight.outputs.prod_config_ready }}" != "true" ]; then
