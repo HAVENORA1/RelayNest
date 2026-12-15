@@ -629,10 +629,11 @@ describe('Capability-Aware Routing, Fallback, Cooldown, Circuit Breaker & Timeou
     expect(p1Concurrent?.circuit_open_until).toBeGreaterThan(Date.now());
 
     // 3. Half-open probe failure doubles circuit_cooldown_seconds (60s * 2 = 120s)
-    await bundle.db
-      .prepare("UPDATE providers SET circuit_open_until = ? WHERE id = 'p1'")
-      .bind(Date.now() - 1000)
-      .run();
+    const pastOpen = Date.now() - 1000;
+    await bundle.db.batch([
+      bundle.db.prepare("UPDATE providers SET circuit_open_until = ? WHERE id = 'p1'").bind(pastOpen),
+      bundle.db.prepare("UPDATE accounts SET circuit_open_until = ? WHERE id = 'acct_1'").bind(pastOpen),
+    ]);
     mockFetch.enqueue(() => jsonResponse({ error: { message: 'probe fail' } }, 503));
     await app.request(
       '/v1/chat/completions',

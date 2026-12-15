@@ -121,13 +121,21 @@ export function createContainer(
     routingRepo,
     modelsRepo,
     groupsRepo,
+    accountsRepo,
     credentialsRepo,
     usageRepo,
     settings,
     audit,
     env,
+    env.DB,
   );
-  const fallback = new FallbackService(providersRepo, credentialsRepo, alerts);
+  const fallback = new FallbackService(
+    providersRepo,
+    accountsRepo,
+    credentialsRepo,
+    alerts,
+    env,
+  );
   const execution = new ExecutionService(
     routing,
     fallback,
@@ -136,6 +144,7 @@ export function createContainer(
     quotas,
     settings,
     keysRepo,
+    accountsRepo,
     env,
   );
   const providers = new ProviderService(

@@ -197,12 +197,34 @@ export class UsageRepository {
 
   async getTodayObservedUsageByCredential(dateStr: string): Promise<Map<string, number>> {
     const res = await this.db
-      .prepare('SELECT credential_id, attempts_count FROM usage_daily WHERE date = ?')
+      .prepare(
+        `SELECT credential_id, COALESCE(SUM(attempts_count), 0) AS attempts_count
+         FROM usage_daily
+         WHERE date = ?
+         GROUP BY credential_id`,
+      )
       .bind(dateStr)
       .all<{ credential_id: string; attempts_count: number }>();
     const map = new Map<string, number>();
     for (const row of res.results) {
       map.set(row.credential_id, Number(row.attempts_count));
+    }
+    return map;
+  }
+
+  async getTodayObservedUsageByAccount(dateStr: string): Promise<Map<string, number>> {
+    const res = await this.db
+      .prepare(
+        `SELECT account_id, COALESCE(SUM(attempts_count), 0) AS attempts_count
+         FROM usage_daily
+         WHERE date = ? AND account_id IS NOT NULL
+         GROUP BY account_id`,
+      )
+      .bind(dateStr)
+      .all<{ account_id: string; attempts_count: number }>();
+    const map = new Map<string, number>();
+    for (const row of res.results) {
+      map.set(row.account_id, Number(row.attempts_count));
     }
     return map;
   }

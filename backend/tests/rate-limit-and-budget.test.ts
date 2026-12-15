@@ -338,8 +338,8 @@ describe('Rate Limiting, KV Cache, D1 Write Budget, Hosting Truth & Cron Retenti
           bundle.ctx,
         );
         expect(okRes.status).toBe(200);
-        // Budget upper bound from docs/02-database.md: <= ~22 changes for N=5 (1 rl + 5*(usage+daily+prov+cred) + 1 gw_req + throttled touch)
-        expect(bundle.db.stats.totalChanges).toBeLessThanOrEqual(2 + attemptsCount * 4 + 2);
+        // Account-aware Metric B (totalChanges): single-account failure adds 1 account mutation per attempt (+ optional throttled touch)
+        expect(bundle.db.stats.totalChanges).toBeLessThanOrEqual(2 + attemptsCount * 5 + 4);
       }
     }
 
